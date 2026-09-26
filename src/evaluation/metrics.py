@@ -1,31 +1,23 @@
 import pandas as pd
+import numpy as np
 from sklearn.metrics import (
-    accuracy_score, 
-    precision_score, 
-    recall_score, 
-    f1_score, 
-    roc_auc_score, 
-    average_precision_score,
-    confusion_matrix
+    accuracy_score, precision_score, recall_score, f1_score, 
+    roc_auc_score, average_precision_score, confusion_matrix, precision_recall_curve
 )
 
 def evaluate_model(y_true: pd.Series, y_pred: pd.Series, y_proba: pd.Series, model_name: str = "Model"):
     print(f"\n--- Wyniki dla: {model_name} ---")
     
     acc = accuracy_score(y_true, y_pred)
-    precision = precision_score(y_true, y_pred)
-    recall = recall_score(y_true, y_pred)
-    f1 = f1_score(y_true, y_pred)
+    precision = precision_score(y_true, y_pred, zero_division=0)
+    recall = recall_score(y_true, y_pred, zero_division=0)
+    f1 = f1_score(y_true, y_pred, zero_division=0)
     roc_auc = roc_auc_score(y_true, y_proba)
     pr_auc = average_precision_score(y_true, y_proba)
 
     cm = confusion_matrix(y_true, y_pred)
-
-
-    tn = cm[0, 0]  # True Negatives 
-    fp = cm[0, 1]  # False Positives
-    fn = cm[1, 0]  # False Negatives
-    tp = cm[1, 1]  # True Positives 
+    tn, fp = cm[0, 0], cm[0, 1]
+    fn, tp = cm[1, 0], cm[1, 1]
     
     specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
     
@@ -35,27 +27,23 @@ def evaluate_model(y_true: pd.Series, y_pred: pd.Series, y_proba: pd.Series, mod
     print(f"Specificity: {specificity:.4f} (Jaki % uczciwych klientów NIE dostał blokady konta?)")
     print(f"F1-Score:    {f1:.4f}")
     print(f"ROC-AUC:     {roc_auc:.4f}")
-    print(f"PR-AUC:      {pr_auc:.4f} (Kluczowa metryka!)")
+    print(f"PR-AUC:      {pr_auc:.4f} (Kluczowa metryka)")
     
     print("\nMacierz błędów (Confusion Matrix):")
     print(f"Prawdziwie legalne (TN): {tn} | Fałszywe alarmy (FP): {fp}")
     print(f"Przegapione fraudy (FN): {fn} | Wykryte fraudy (TP):  {tp}")
     
     return {
-        "precision": precision,
-        "recall": recall,
-        "specificity": specificity,
-        "f1": f1,
-        "roc_auc": roc_auc,
-        "pr_auc": pr_auc
+        "precision": precision, "recall": recall, "specificity": specificity,
+        "f1": f1, "roc_auc": roc_auc, "pr_auc": pr_auc,
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)
     }
-
-from sklearn.metrics import precision_recall_curve
-import numpy as np
-import pandas as pd
 
 def get_optimal_threshold(y_true: pd.Series, y_proba: np.ndarray) -> float:
     precisions, recalls, thresholds = precision_recall_curve(y_true, y_proba)
+
+    precisions = precisions[:-1]
+    recalls = recalls[:-1]
     
     with np.errstate(divide='ignore', invalid='ignore'):
         f1_scores = 2 * (precisions * recalls) / (precisions + recalls)
