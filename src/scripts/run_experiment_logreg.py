@@ -62,7 +62,6 @@ def main():
     print("STEP 3: Optimized C + Optimized Threshold (OOF Validation)")
     print("="*60)
 
-    print("Generowanie predykcji OOF (Out-Of-Fold) ze splotów czasowych...")
     cv_splits = get_temporal_cv_splits(X_train)
     
     oof_y_true, oof_proba = get_temporal_oof_predictions(best_model, X_train, y_train, cv_splits)
@@ -89,7 +88,6 @@ def main():
     df_metrics = pd.DataFrame([results_step1, results_step2, results_step3])
     cols = ['step_name'] + [col for col in df_metrics.columns if col != 'step_name']
     df_metrics[cols].to_csv(metrics_path, index=False)
-    print(f"[INFO] Incremental metrics successfully saved to CSV.")
 
 if __name__ == "__main__":
     main()

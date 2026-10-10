@@ -1,8 +1,21 @@
 import copy
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch_geometric.loader import NeighborLoader
 from torch_geometric.utils import subgraph
+
+class FocalLoss(nn.Module):
+    def __init__(self, weight=None, gamma=2.0):
+        super(FocalLoss, self).__init__()
+        self.weight = weight
+        self.gamma = gamma
+
+    def forward(self, inputs, targets):
+        ce_loss = F.cross_entropy(inputs, targets, weight=self.weight, reduction='none')
+        pt = torch.exp(-ce_loss)
+        focal_loss = ((1 - pt) ** self.gamma) * ce_loss
+        return focal_loss.mean()
 
 def train_graphsage(
     model,
@@ -13,10 +26,15 @@ def train_graphsage(
     patience=20,
     batch_size=1024,
     device="cpu",
+    use_scheduler=False,
+    train_num_neighbors=[15, 10],
+    use_focal_loss=False
 ):
     model = model.to(device)
 
     train_nodes_mask = data.time_stamp <= 30
+    safe_train_mask = data.train_mask & train_nodes_mask
+
     train_edge_index, _ = subgraph(
         train_nodes_mask,
         data.edge_index,
@@ -28,10 +46,11 @@ def train_graphsage(
 
     train_loader = NeighborLoader(
         train_data,
-        num_neighbors=[15, 10],
+        num_neighbors=train_num_neighbors,
         batch_size=batch_size,
-        input_nodes=data.train_mask,
+        input_nodes=safe_train_mask,
         shuffle=True,
+        drop_last=True
     )
 
     val_loaders = []
@@ -41,25 +60,20 @@ def train_graphsage(
     for current_week in range(val_start_week, val_end_week + 1):
         hist_nodes_mask = data.time_stamp <= current_week
         hist_edge_index, _ = subgraph(
-            hist_nodes_mask,
-            data.edge_index,
-            relabel_nodes=False,
-            num_nodes=data.num_nodes,
+            hist_nodes_mask, data.edge_index, relabel_nodes=False, num_nodes=data.num_nodes,
         )
-        
         step_val_data = copy.copy(data)
         step_val_data.edge_index = hist_edge_index
-        
         step_val_nodes_mask = (data.time_stamp == current_week) & data.val_mask
         
         if not step_val_nodes_mask.any():
             continue
             
         step_val_loader = NeighborLoader(
-            step_val_data,
-            num_neighbors=[-1, -1],
+            step_val_data, 
+            num_neighbors=[100, 100],
             batch_size=batch_size * 2,
-            input_nodes=step_val_nodes_mask,
+            input_nodes=step_val_nodes_mask, 
             shuffle=False,
         )
         val_loaders.append(step_val_loader)
@@ -70,15 +84,24 @@ def train_graphsage(
     weight_class_1 = num_class_0 / num_class_1 if num_class_1 > 0 else 1.0
 
     class_weights = torch.tensor([1.0, weight_class_1], dtype=torch.float, device=device)
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
+
+    if use_focal_loss:
+        criterion = FocalLoss(weight=class_weights, gamma=2.0)
+    else:
+        criterion = nn.CrossEntropyLoss(weight=class_weights)
+        
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    if use_scheduler:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode='max', factor=0.5, patience=5, min_lr=1e-5
+        )
 
     best_val_f1 = -1.0
     best_model_wts = copy.deepcopy(model.state_dict())
     epochs_no_improve = 0
 
-    print(f"Start of GraphSAGE training (Max Epochs: {epochs}, Patience: {patience})...\n")
-
+    print(f"Start of GraphSAGE training (Max Epochs: {epochs}, Patience: {patience}, Scheduler: {use_scheduler})...")
 
     for epoch in range(epochs):
         model.train()
@@ -88,7 +111,6 @@ def train_graphsage(
         for batch in train_loader:
             batch = batch.to(device)
             optimizer.zero_grad()
-
             out = model(batch.x, batch.edge_index)
             target_out = out[: batch.batch_size]
             target_y = batch.y[: batch.batch_size]
@@ -114,7 +136,6 @@ def train_graphsage(
                     out = model(batch.x, batch.edge_index)
                     target_out = out[: batch.batch_size]
                     target_y = batch.y[: batch.batch_size]
-
                     v_loss = criterion(target_out, target_y)
                     total_val_loss += v_loss.item()
                     val_batches += 1
@@ -123,7 +144,6 @@ def train_graphsage(
                     tp += ((preds == 1) & (target_y == 1)).sum().item()
                     fp += ((preds == 1) & (target_y == 0)).sum().item()
                     fn += ((preds == 0) & (target_y == 1)).sum().item()
-                    
                     del batch, out, target_out, target_y
 
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
@@ -131,12 +151,13 @@ def train_graphsage(
         val_f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
         avg_val_loss = total_val_loss / val_batches if val_batches > 0 else 0.0
 
-        if (epoch + 1) % 5 == 0 or epoch == 0:
-            print(
-                f"Epoch: {epoch+1:>3} | Train Loss: {avg_train_loss:.4f} | "
-                f"Val Loss: {avg_val_loss:.4f} | Recall: {recall:.4f} | "
-                f"Prec: {precision:.4f} | Val F1: {val_f1:.4f}"
-            )
+        if use_scheduler:
+            scheduler.step(val_f1)
+            
+        current_lr = optimizer.param_groups[0]['lr']
+
+        if ((epoch + 1) % 10 == 0) and not (epochs < 100): 
+            print(f"Epoch: {epoch+1:>3} | LR: {current_lr:.6f} | Train Loss: {avg_train_loss:.4f} | Val F1: {val_f1:.4f}")
 
         if val_f1 > best_val_f1:
             best_val_f1 = val_f1
@@ -146,8 +167,7 @@ def train_graphsage(
             epochs_no_improve += 1
 
         if epochs_no_improve >= patience:
-            print(f"\n[Early Stopping] No improvement in Val F1 for {patience} epochs.")
             break
 
     model.load_state_dict(best_model_wts)
-    return model
+    return model, best_val_f1
