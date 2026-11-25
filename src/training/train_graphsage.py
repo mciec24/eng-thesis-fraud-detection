@@ -1,173 +1,293 @@
 import copy
+from typing import Any, Dict, List, Optional, Tuple
+import warnings
+
+import numpy as np
+import optuna
+from optuna.samplers import TPESampler
+import pandas as pd
+from sklearn.metrics import average_precision_score
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.loader import NeighborLoader
+from torch_geometric.data import Data
 from torch_geometric.utils import subgraph
 
-class FocalLoss(nn.Module):
-    def __init__(self, weight=None, gamma=2.0):
-        super(FocalLoss, self).__init__()
-        self.weight = weight
-        self.gamma = gamma
+from models.gnn_models import DeepGraphSAGEModel, GraphSAGEModel
+from models.incremental_graphsage import StepCache, set_seed
 
-    def forward(self, inputs, targets):
-        ce_loss = F.cross_entropy(inputs, targets, weight=self.weight, reduction='none')
-        pt = torch.exp(-ce_loss)
-        focal_loss = ((1 - pt) ** self.gamma) * ce_loss
-        return focal_loss.mean()
+RangeSubgraph = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
-def train_graphsage(
-    model,
-    data,
-    epochs=100,
-    lr=0.001,
-    weight_decay=5e-4,
-    patience=20,
-    batch_size=1024,
-    device="cpu",
-    use_scheduler=False,
-    train_num_neighbors=[15, 10],
-    use_focal_loss=False
-):
-    model = model.to(device)
+# 4 foldy Temporal CV na krokach 1-28 — w 100% symetryczne z Batch LogReg i Batch XGBoost
+DEFAULT_CV_FOLDS: List[Tuple[int, int, int, int]] = [
+    (1, 16, 17, 19),
+    (1, 19, 20, 22),
+    (1, 22, 23, 25),
+    (1, 25, 26, 28),
+]
 
-    train_nodes_mask = data.time_stamp <= 30
-    safe_train_mask = data.train_mask & train_nodes_mask
 
-    train_edge_index, _ = subgraph(
-        train_nodes_mask,
+def build_graphsage_model(
+    arch_name: str,
+    in_channels: int,
+    hidden_channels: int = 64,
+    out_channels: int = 2,
+    dropout: float = 0.5,
+    aggr: str = "mean",
+) -> nn.Module:
+    if arch_name == "2-Layer-Base":
+        return GraphSAGEModel(
+            in_channels=in_channels,
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            dropout=dropout,
+            aggr=aggr,
+        )
+    if arch_name == "3-Layer-Residual":
+        return DeepGraphSAGEModel(
+            in_channels=in_channels,
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            num_layers=3,
+            dropout=dropout,
+            aggr=aggr,
+        )
+    raise ValueError(f"Nieznana architektura: {arch_name}")
+
+
+def extract_range_subgraph(
+    data: Data,
+    start_step: int,
+    end_step: int,
+    device: torch.device,
+) -> RangeSubgraph:
+    """
+    Wyodrębnia podgraf z przedziału [start_step, end_step].
+    Węzły nieetykietowane (y == 2) pozostają w grafie do propagacji wiadomości,
+    natomiast labeled_mask wyklucza je z funkcji straty i ewaluacji.
+    """
+    range_mask = (data.time_stamp >= start_step) & (data.time_stamp <= end_step)
+    edge_index_sub, _ = subgraph(
+        range_mask,
         data.edge_index,
-        relabel_nodes=False,
+        relabel_nodes=True,
         num_nodes=data.num_nodes,
     )
-    train_data = copy.copy(data)
-    train_data.edge_index = train_edge_index
+    x_sub = data.x[range_mask].to(device)
+    y_sub = data.y[range_mask].to(device)
+    time_sub = data.time_stamp[range_mask].to(device)
+    labeled_mask = y_sub != 2
+    edge_index_sub = edge_index_sub.to(device)
+    return x_sub, edge_index_sub, y_sub, time_sub, labeled_mask
 
-    train_loader = NeighborLoader(
-        train_data,
-        num_neighbors=train_num_neighbors,
-        batch_size=batch_size,
-        input_nodes=safe_train_mask,
-        shuffle=True,
-        drop_last=True
-    )
 
-    val_loaders = []
-    val_start_week = 31
-    val_end_week = 34
-
-    for current_week in range(val_start_week, val_end_week + 1):
-        hist_nodes_mask = data.time_stamp <= current_week
-        hist_edge_index, _ = subgraph(
-            hist_nodes_mask, data.edge_index, relabel_nodes=False, num_nodes=data.num_nodes,
-        )
-        step_val_data = copy.copy(data)
-        step_val_data.edge_index = hist_edge_index
-        step_val_nodes_mask = (data.time_stamp == current_week) & data.val_mask
-        
-        if not step_val_nodes_mask.any():
-            continue
-            
-        step_val_loader = NeighborLoader(
-            step_val_data, 
-            num_neighbors=[100, 100],
-            batch_size=batch_size * 2,
-            input_nodes=step_val_nodes_mask, 
-            shuffle=False,
-        )
-        val_loaders.append(step_val_loader)
-
-    train_labels = data.y[data.train_mask]
-    num_class_0 = (train_labels == 0).sum().item()
-    num_class_1 = (train_labels == 1).sum().item()
-    weight_class_1 = num_class_0 / num_class_1 if num_class_1 > 0 else 1.0
-
-    class_weights = torch.tensor([1.0, weight_class_1], dtype=torch.float, device=device)
-
-    if use_focal_loss:
-        criterion = FocalLoss(weight=class_weights, gamma=2.0)
-    else:
-        criterion = nn.CrossEntropyLoss(weight=class_weights)
-        
+def train_full_batch_graphsage(
+    model: nn.Module,
+    train_subgraph: RangeSubgraph,
+    epochs: int = 100,
+    lr: float = 1e-3,
+    weight_decay: float = 5e-4,
+) -> nn.Module:
+    """Trenuje model GraphSAGE wsadowo (full-batch) na podgrafie treningowym."""
+    x_train, edge_index_train, y_train, _, labeled_mask = train_subgraph
+    criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    if use_scheduler:
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='max', factor=0.5, patience=5, min_lr=1e-5
+    model.train()
+    for _ in range(epochs):
+        optimizer.zero_grad()
+        out = model(x_train, edge_index_train)
+        loss = criterion(out[labeled_mask], y_train[labeled_mask])
+        loss.backward()
+        optimizer.step()
+
+    return model
+
+
+def predict_range_steps(
+    model: nn.Module,
+    data: Data,
+    start_step: int,
+    end_step: int,
+    device: torch.device,
+    step_cache: Optional[StepCache] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generuje predykcje krok po kroku w przedziale [start_step, end_step] bez aktualizacji wag."""
+    model.eval()
+    y_true: List[int] = []
+    y_proba: List[float] = []
+    eval_steps: List[int] = []
+
+    with torch.no_grad():
+        for step in range(start_step, end_step + 1):
+            if step_cache is not None and step in step_cache:
+                x_step, edge_index_step, y_step, labeled_mask = step_cache[step]
+                x_step = x_step.to(device)
+                edge_index_step = edge_index_step.to(device)
+                y_step = y_step.to(device)
+                labeled_mask = labeled_mask.to(device)
+            else:
+                x_step, edge_index_step, y_step, _, labeled_mask = extract_range_subgraph(
+                    data, step, step, device
+                )
+
+            if not labeled_mask.any():
+                continue
+
+            out = model(x_step, edge_index_step)
+            probs = F.softmax(out[labeled_mask], dim=1)[:, 1].cpu().numpy()
+            trues = y_step[labeled_mask].cpu().numpy()
+
+            y_true.extend(trues.tolist())
+            y_proba.extend(probs.tolist())
+            eval_steps.extend([step] * len(trues))
+
+    return np.array(y_true), np.array(y_proba), np.array(eval_steps)
+
+
+def tune_batch_graphsage(
+    data: Data,
+    in_channels: int,
+    arch_name: str,
+    device: torch.device,
+    step_cache: Optional[StepCache] = None,
+    cv_folds: Optional[List[Tuple[int, int, int, int]]] = None,
+    n_trials: int = 30,
+    random_state: int = 1,
+) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """
+    Optymalizuje hiperparametry wsadowego GraphSAGE za pomocą Optuny (TPE)
+    w 4-foldowym Temporal CV na krokach 1-28 (średnia makro PR-AUC po blokach
+    17-19, 20-22, 23-25, 26-28).
+    Kroki 29-34 pozostają nietknięte pod dobór progu decyzyjnego w Step 3.
+    """
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    folds = cv_folds if cv_folds is not None else DEFAULT_CV_FOLDS
+
+    # Jednorazowa ekstrakcja podgrafów treningowych dla wszystkich foldów CV
+    fold_train_subgraphs: List[Tuple[RangeSubgraph, int, int]] = [
+        (extract_range_subgraph(data, tr_start, tr_end, device), val_start, val_end)
+        for tr_start, tr_end, val_start, val_end in folds
+    ]
+
+    best_pr_auc = -1.0
+    best_params: Optional[Dict[str, Any]] = None
+    trial_rows: List[Dict[str, Any]] = []
+
+    def objective(trial: optuna.Trial) -> float:
+        nonlocal best_pr_auc, best_params
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        params: Dict[str, Any] = {
+            "hidden_channels": trial.suggest_categorical("hidden_channels", [32, 64, 128]),
+            "dropout": trial.suggest_float("dropout", 0.1, 0.6),
+            "aggr": trial.suggest_categorical("aggr", ["mean", "max"]),
+            "lr": trial.suggest_float("lr", 1e-4, 1e-2, log=True),
+            "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-2, log=True),
+            "epochs": trial.suggest_int("epochs", 30, 200, step=10),
+        }
+
+        fold_scores: List[float] = []
+        for fold_idx, (train_sub, val_start, val_end) in enumerate(fold_train_subgraphs):
+            set_seed(random_state * 100 + fold_idx)
+
+            model = build_graphsage_model(
+                arch_name=arch_name,
+                in_channels=in_channels,
+                hidden_channels=params["hidden_channels"],
+                dropout=params["dropout"],
+                aggr=params["aggr"],
+            ).to(device)
+
+            trained_model = train_full_batch_graphsage(
+                model=model,
+                train_subgraph=train_sub,
+                epochs=params["epochs"],
+                lr=params["lr"],
+                weight_decay=params["weight_decay"],
+            )
+
+            val_y, val_proba, _ = predict_range_steps(
+                trained_model, data, val_start, val_end, device, step_cache=step_cache
+            )
+
+            if not np.isfinite(val_proba).all():
+                trial_rows.append(
+                    {
+                        "trial_number": trial.number,
+                        "val_pr_auc": np.nan,
+                        "status": "DIVERGED",
+                        **params,
+                    }
+                )
+                raise optuna.TrialPruned("Non-finite probabilities")
+
+            if (val_y == 1).sum() == 0:
+                warnings.warn(
+                    f"Pominięto fold {fold_idx} ({val_start}-{val_end}) w trialu {trial.number}: "
+                    "brak klasy pozytywnej.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            fold_scores.append(float(average_precision_score(val_y, val_proba)))
+
+        mean_pr_auc = float(np.mean(fold_scores)) if fold_scores else 0.0
+        is_new_best = mean_pr_auc > best_pr_auc
+        if is_new_best:
+            best_pr_auc = mean_pr_auc
+            best_params = copy.deepcopy(params)
+
+        trial_rows.append(
+            {
+                "trial_number": trial.number,
+                "val_pr_auc": mean_pr_auc,
+                "status": "COMPLETE",
+                **params,
+            }
         )
 
-    best_val_f1 = -1.0
-    best_model_wts = copy.deepcopy(model.state_dict())
-    epochs_no_improve = 0
+        marker = " *BEST*" if is_new_best else ""
+        print(
+            f"[{trial.number + 1:02d}/{n_trials}] Val (17-28, {len(folds)} folds) "
+            f"Mean PR-AUC: {mean_pr_auc:.4f} (best: {best_pr_auc:.4f}) | "
+            f"h={params['hidden_channels']:3d}, aggr={params['aggr']:4s}, "
+            f"drop={params['dropout']:.2f}, ep={params['epochs']:3d}, "
+            f"lr={params['lr']:.5f}, wd={params['weight_decay']:.5f}{marker}"
+        )
+        return mean_pr_auc
 
-    print(f"Start of GraphSAGE training (Max Epochs: {epochs}, Patience: {patience}, Scheduler: {use_scheduler})...")
+    sampler = TPESampler(seed=random_state)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
 
-    for epoch in range(epochs):
-        model.train()
-        total_loss = 0.0
-        total_batches = 0
+    # Próba nr 0 = punkt bazowy (gwarantuje wynik nie gorszy niż Baseline)
+    study.enqueue_trial(
+        {
+            "hidden_channels": 64,
+            "dropout": 0.5,
+            "aggr": "mean",
+            "lr": 1e-3,
+            "weight_decay": 5e-4,
+            "epochs": 100,
+        }
+    )
 
-        for batch in train_loader:
-            batch = batch.to(device)
-            optimizer.zero_grad()
-            out = model(batch.x, batch.edge_index)
-            target_out = out[: batch.batch_size]
-            target_y = batch.y[: batch.batch_size]
+    study.optimize(objective, n_trials=n_trials)
 
-            loss = criterion(target_out, target_y)
-            loss.backward()
-            optimizer.step()
+    if best_params is None:
+        raise RuntimeError("Żadna próba w Optunie nie zakończyła się poprawnie.")
 
-            total_loss += loss.item()
-            total_batches += 1
+    trials_df = (
+        pd.DataFrame(trial_rows)
+        .sort_values(by="val_pr_auc", ascending=False, na_position="last", kind="mergesort")
+        .reset_index(drop=True)
+    )
 
-        avg_train_loss = total_loss / total_batches if total_batches > 0 else 0.0
-
-        model.eval()
-        tp, fp, fn = 0.0, 0.0, 0.0
-        total_val_loss = 0.0
-        val_batches = 0
-
-        with torch.no_grad():
-            for step_val_loader in val_loaders:
-                for batch in step_val_loader:
-                    batch = batch.to(device)
-                    out = model(batch.x, batch.edge_index)
-                    target_out = out[: batch.batch_size]
-                    target_y = batch.y[: batch.batch_size]
-                    v_loss = criterion(target_out, target_y)
-                    total_val_loss += v_loss.item()
-                    val_batches += 1
-
-                    preds = target_out.argmax(dim=1)
-                    tp += ((preds == 1) & (target_y == 1)).sum().item()
-                    fp += ((preds == 1) & (target_y == 0)).sum().item()
-                    fn += ((preds == 0) & (target_y == 1)).sum().item()
-                    del batch, out, target_out, target_y
-
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        val_f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
-        avg_val_loss = total_val_loss / val_batches if val_batches > 0 else 0.0
-
-        if use_scheduler:
-            scheduler.step(val_f1)
-            
-        current_lr = optimizer.param_groups[0]['lr']
-
-        if ((epoch + 1) % 10 == 0) and not (epochs < 100): 
-            print(f"Epoch: {epoch+1:>3} | LR: {current_lr:.6f} | Train Loss: {avg_train_loss:.4f} | Val F1: {val_f1:.4f}")
-
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
-            best_model_wts = copy.deepcopy(model.state_dict())
-            epochs_no_improve = 0
-        else:
-            epochs_no_improve += 1
-
-        if epochs_no_improve >= patience:
-            break
-
-    model.load_state_dict(best_model_wts)
-    return model, best_val_f1
+    print(
+        f"\n>>> Najlepsze parametry ({arch_name}, Temporal CV 17-28 Mean PR-AUC = "
+        f"{best_pr_auc:.4f}): {best_params}"
+    )
+    return best_params, trials_df

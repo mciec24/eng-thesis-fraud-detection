@@ -1,0 +1,284 @@
+from pathlib import Path
+import sys
+from typing import Any, Dict, List
+
+import joblib
+import numpy as np
+import pandas as pd
+
+SRC_DIR = Path(__file__).resolve().parent.parent
+sys.path.append(str(SRC_DIR))
+
+from data.prepare_and_save_data import load_processed_data
+from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold, evaluate_frozen_stage
+from models.incremental_xgboost import IncrementalXGBoost
+from training.train_incremental_xgboost import tune_incremental_xgboost
+
+ROOT_DIR = SRC_DIR.parent
+
+HP_START_STEP = 17
+HP_END_STEP = 28
+HP_BLOCK_SIZE = 3
+DEFAULT_THRESHOLD = 0.5
+N_TRIALS = 50
+VARIANT_NAME = "Online"
+
+
+def evaluate_online_stage(
+    stage_prefix: str,
+    threshold: float,
+    val_y: np.ndarray,
+    val_proba: np.ndarray,
+    val_label: str,
+    test_y: np.ndarray,
+    test_proba: np.ndarray,
+    test_steps: np.ndarray,
+):
+    """Metryki dla walidacji (globalnie) i testu Online (globalnie + krok po kroku)."""
+    res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
+    res_val["threshold"] = float(threshold)
+
+    res_test, per_step_df = evaluate_batch_stage(
+        stage_name=f"{stage_prefix}_Test_Online",
+        threshold=threshold,
+        y_true=test_y,
+        y_proba=test_proba,
+        steps=test_steps,
+    )
+    # evaluate_batch_stage wpisuje variant="Batch" i stage=pełną nazwę — ujednolicamy
+    per_step_df["stage"] = stage_prefix
+    per_step_df["variant"] = VARIANT_NAME
+    return [res_val, res_test], per_step_df
+
+
+def main() -> None:
+    X_train, y_train, X_test, y_test = load_processed_data()
+
+    # Deterministyczne sortowanie po czasie (spójność kolejności wierszy z wariantem Batch)
+    X_train = X_train.sort_values("time_stamp", kind="mergesort")
+    y_train = y_train.loc[X_train.index]
+    X_test = X_test.sort_values("time_stamp", kind="mergesort")
+    y_test = y_test.loc[X_test.index]
+
+    test_y_ref = y_test.to_numpy()
+    test_steps_ref = X_test["time_stamp"].to_numpy()
+
+    train_end_step = int(X_train["time_stamp"].max())
+    hp_val_label = f"Val_{HP_START_STEP}_{HP_END_STEP}"
+    thresh_val_label = f"Val_{HP_END_STEP + 1}_{train_end_step}"
+
+    mask_thresh = X_train["time_stamp"] > HP_END_STEP
+    X_train_thresh = X_train.loc[mask_thresh]
+    y_train_thresh = y_train.loc[mask_thresh]
+
+    all_global_results: List[Dict[str, Any]] = []
+    all_per_step_dfs: List[pd.DataFrame] = []
+
+    # =========================================================================
+    # STEP 1: Baseline (domyślne parametry, próg = 0.5)
+    # =========================================================================
+    print("\n" + "=" * 75)
+    print(
+        "STEP 1: Baseline Incremental XGBoost "
+        f"(trees_per_step=10, max_depth=6, lr=0.1, Threshold={DEFAULT_THRESHOLD})"
+    )
+    print("=" * 75)
+
+    baseline_model = IncrementalXGBoost(
+        trees_per_step=10,
+        max_depth=6,
+        learning_rate=0.1,
+        random_state=1,
+    )
+    base_val_y, base_val_proba, base_val_steps = baseline_model.fit_predict_steps(
+        X_train, y_train
+    )
+    base_hp_mask = (base_val_steps >= HP_START_STEP) & (base_val_steps <= HP_END_STEP)
+
+    # Kontynuacja test-then-train na krokach testowych (model po kroku 34)
+    base_online_y, base_online_proba, base_online_steps = baseline_model.fit_predict_steps(
+        X_test, y_test
+    )
+
+    assert np.array_equal(test_steps_ref, base_online_steps)
+    assert np.array_equal(test_y_ref, base_online_y)
+    assert baseline_model.booster_ is not None
+    print(
+        f"Liczba drzew (Baseline) po kroku {int(test_steps_ref.max())}: "
+        f"{baseline_model.booster_.num_boosted_rounds()}"
+    )
+
+    step1_global, step1_per_step = evaluate_online_stage(
+        stage_prefix="1_Baseline",
+        threshold=DEFAULT_THRESHOLD,
+        val_y=base_val_y[base_hp_mask],
+        val_proba=base_val_proba[base_hp_mask],
+        val_label=hp_val_label,
+        test_y=base_online_y,
+        test_proba=base_online_proba,
+        test_steps=base_online_steps,
+    )
+    all_global_results.extend(step1_global)
+    all_per_step_dfs.append(step1_per_step)
+
+    # =========================================================================
+    # STEP 2: Optymalizacja hiperparametrów (Optuna TPE, Val 17-28, Mean Block PR-AUC)
+    # =========================================================================
+    print("\n" + "=" * 75)
+    print(
+        f"STEP 2: Optuna TPE ({N_TRIALS} prób) na {hp_val_label} "
+        f"(Mean PR-AUC po blokach {HP_BLOCK_SIZE}-krokowych)"
+    )
+    print("=" * 75)
+
+    best_model, best_params, best_val_y, best_val_proba, trials_df = (
+        tune_incremental_xgboost(
+            X_train=X_train,
+            y_train=y_train,
+            n_trials=N_TRIALS,
+            random_state=1,
+            hp_start_step=HP_START_STEP,
+            hp_end_step=HP_END_STEP,
+            block_size=HP_BLOCK_SIZE,
+        )
+    )
+        # FROZEN (pod próg): stan po kroku 28 -> predykcje 29-34 BEZ aktualizacji
+    frozen_val_y = y_train_thresh.to_numpy()
+    frozen_val_proba = best_model.predict_proba(X_train_thresh)[:, 1]
+
+    # Kontynuacja test-then-train zwycięskiego modelu (stan po kroku 28) na oknie 29-34 -> pod próg
+    thresh_y, thresh_proba, _ = best_model.fit_predict_steps(X_train_thresh, y_train_thresh)
+        # FROZEN (test): stan po kroku 34 -> predykcje 35-49 BEZ aktualizacji
+    frozen_test_proba = best_model.predict_proba(X_test)[:, 1]
+
+    assert best_model.booster_ is not None
+    n_trees_after_train = best_model.booster_.num_boosted_rounds()
+
+    # Test Online: kopia modelu po kroku 34 kontynuuje test-then-train na 35-49
+    tuned_online_model = best_model.copy()
+    tuned_online_y, tuned_online_proba, tuned_online_steps = (
+        tuned_online_model.fit_predict_steps(X_test, y_test)
+    )
+
+    assert np.array_equal(test_steps_ref, tuned_online_steps)
+    assert np.array_equal(test_y_ref, tuned_online_y)
+    assert tuned_online_model.booster_ is not None
+    print(
+        f"Liczba drzew (Tuned) -> po kroku {train_end_step}: {n_trees_after_train} | "
+        f"po kroku {int(test_steps_ref.max())}: {tuned_online_model.booster_.num_boosted_rounds()}"
+    )
+
+    step2_global, step2_per_step = evaluate_online_stage(
+        stage_prefix="2_Tuned",
+        threshold=DEFAULT_THRESHOLD,
+        val_y=best_val_y,
+        val_proba=best_val_proba,
+        val_label=hp_val_label,
+        test_y=tuned_online_y,
+        test_proba=tuned_online_proba,
+        test_steps=tuned_online_steps,
+    )
+    all_global_results.extend(step2_global)
+    all_per_step_dfs.append(step2_per_step)
+
+    # =========================================================================
+    # STEP 3: Optymalizacja progu decyzyjnego (Max F1 na 29-34, test-then-train)
+    # =========================================================================
+    print("\n" + "=" * 75)
+    print(f"STEP 3: Optymalizacja progu decyzyjnego (Max F1 na {thresh_val_label})")
+    print("=" * 75)
+
+    best_threshold, best_val_f1 = find_best_threshold(thresh_y, thresh_proba)
+    print(
+        f"Optymalny próg Online ({thresh_val_label}): "
+        f"{best_threshold:.4f} (Val F1 = {best_val_f1:.4f})"
+    )
+
+    step3_global, step3_per_step = evaluate_online_stage(
+        stage_prefix="3_Final",
+        threshold=best_threshold,
+        val_y=thresh_y,
+        val_proba=thresh_proba,
+        val_label=thresh_val_label,
+        test_y=tuned_online_y,
+        test_proba=tuned_online_proba,
+        test_steps=tuned_online_steps,
+    )
+    all_global_results.extend(step3_global)
+    all_per_step_dfs.append(step3_per_step)
+
+        # =========================================================================
+    # STEP 4: Incremental Frozen (model po kroku 34 bez aktualizacji na teście)
+    # =========================================================================
+    print("\n" + "=" * 75)
+    print(f"STEP 4: Incremental Frozen (próg na {thresh_val_label} bez aktualizacji)")
+    print("=" * 75)
+
+    frozen_global, frozen_per_step, frozen_threshold, frozen_val_f1 = evaluate_frozen_stage(
+        stage_prefix="4_Frozen",
+        val_y=frozen_val_y,
+        val_proba=frozen_val_proba,
+        val_label=thresh_val_label,
+        test_y=test_y_ref,
+        test_proba=frozen_test_proba,
+        test_steps=test_steps_ref,
+        default_threshold=DEFAULT_THRESHOLD,
+    )
+    print(f"Próg Frozen: {frozen_threshold:.4f} (Val F1 = {frozen_val_f1:.4f})")
+    all_global_results.extend(frozen_global)
+    all_per_step_dfs.append(frozen_per_step)
+
+    # =========================================================================
+    # PODSUMOWANIE I ZAPIS
+    # =========================================================================
+    df_metrics = pd.DataFrame(all_global_results)
+    priority_cols = ["step_name", "threshold"]
+    cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]
+    df_metrics = df_metrics[cols]
+
+    df_per_step = pd.concat(all_per_step_dfs, ignore_index=True)
+
+    print(f"\n=== TOP 5 PRÓB OPTUNA ({hp_val_label}, Mean Block PR-AUC) ===")
+    print(trials_df.head(5).round(4).to_string(index=False))
+
+    print("\n=== WYNIKI GLOBALNE (WSZYSTKIE ETAPY) ===")
+    print(df_metrics.round(4).to_string(index=False))
+
+    print("\n=== WYNIKI KROK PO KROKU — FINALNY MODEL ONLINE (STEP 3, KROKI 35-49) ===")
+    print(step3_per_step.round(4).to_string(index=False))
+
+    output_models_dir = ROOT_DIR / "outputs" / "models"
+    output_models_dir.mkdir(parents=True, exist_ok=True)
+    model_path = output_models_dir / "best_xgb_incremental_model.pkl"
+
+    joblib.dump(
+        {
+            "model": best_model,  # stan po kroku 34 (punkt startowy dla testu Online, bez danych testowych)
+            "threshold": best_threshold,
+            "best_params": best_params,
+            "val_pr_auc": float(trials_df.loc[0, "val_pr_auc"]),
+            "val_f1_at_threshold": best_val_f1,
+            "n_trees_after_train": n_trees_after_train,
+        },
+        model_path,
+    )
+
+    output_metrics_dir = ROOT_DIR / "outputs" / "metrics"
+    output_metrics_dir.mkdir(parents=True, exist_ok=True)
+
+    metrics_path = output_metrics_dir / "xgb_incremental_metrics.csv"
+    per_step_path = output_metrics_dir / "xgb_incremental_per_step.csv"
+    trials_path = output_metrics_dir / "xgb_incremental_optuna_trials.csv"
+
+    df_metrics.to_csv(metrics_path, index=False)
+    df_per_step.to_csv(per_step_path, index=False)
+    trials_df.to_csv(trials_path, index=False)
+
+    print(f"\nZapisano model:         {model_path}")
+    print(f"Zapisano metryki:       {metrics_path}")
+    print(f"Zapisano per-step:      {per_step_path}")
+    print(f"Zapisano próby Optuny:  {trials_path}")
+
+
+if __name__ == "__main__":
+    main()

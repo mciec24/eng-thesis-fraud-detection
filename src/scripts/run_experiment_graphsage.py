@@ -1,259 +1,257 @@
-import os
-import random
-import sys
-import copy
 from pathlib import Path
-import numpy as np
+import sys
+from typing import Any, Dict, List, Optional
+import warnings
+
 import pandas as pd
 import torch
-import torch.nn.functional as F
-from torch_geometric.loader import NeighborLoader
-from torch_geometric.utils import subgraph
-import optuna
-from sklearn.metrics import precision_recall_curve
 
 SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
 
-import warnings
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
 from data.data_gnn import load_processed_data_graphsage
-from evaluation.metrics import evaluate_model
-from models.gnn_models import GraphSAGEModel
-from training.train_graphsage import train_graphsage
+from evaluation.metrics import evaluate_batch_stage, find_best_threshold
+from models.incremental_graphsage import build_step_subgraphs, set_seed
+from training.train_graphsage import (
+    build_graphsage_model,
+    extract_range_subgraph,
+    predict_range_steps,
+    train_full_batch_graphsage,
+    tune_batch_graphsage,
+)
 
 ROOT_DIR = SRC_DIR.parent
 
-def set_seed(seed: int = 1):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-def get_inductive_test_predictions(trained_model, data, device, start_test_week=35):
-    trained_model.eval()
-    all_probas = []
-    all_trues = []
-    end_test_week = int(data.time_stamp.max().item())
-
-    with torch.no_grad():
-        for current_week in range(start_test_week, end_test_week + 1):
-            historical_mask = data.time_stamp <= current_week
-            historical_edge_index, _ = subgraph(
-                historical_mask, data.edge_index, relabel_nodes=False, num_nodes=data.num_nodes,
-            )
-            step_data = copy.copy(data)
-            step_data.edge_index = historical_edge_index
-
-            current_week_test_mask = (data.time_stamp == current_week) & (data.y != 2)
-            if not current_week_test_mask.any():
-                continue
-
-            test_loader = NeighborLoader(
-                step_data, 
-                num_neighbors=[100, 100],
-                batch_size=2048,
-                input_nodes=current_week_test_mask, 
-                shuffle=False,
-            )
-
-            for batch in test_loader:
-                batch = batch.to(device)
-                out = trained_model(batch.x, batch.edge_index)
-                target_out = out[: batch.batch_size]
-                probs = F.softmax(target_out, dim=1)[:, 1].cpu().numpy()
-                trues = batch.y[: batch.batch_size].cpu().numpy()
-                all_probas.extend(probs)
-                all_trues.extend(trues)
-                del batch, out, target_out
-
-    return np.array(all_trues), np.array(all_probas)
+HP_END_STEP = 28
+TRAIN_END_STEP = 34
+DEFAULT_THRESHOLD = 0.5
+RANDOM_SEED = 1
 
 
-def get_inductive_val_predictions(trained_model, data, device):
-    trained_model.eval()
-    all_probas = []
-    all_trues = []
-
-    with torch.no_grad():
-        for current_week in range(31, 35):
-            historical_mask = data.time_stamp <= current_week
-            historical_edge_index, _ = subgraph(
-                historical_mask, data.edge_index, relabel_nodes=False, num_nodes=data.num_nodes,
-            )
-            step_data = copy.copy(data)
-            step_data.edge_index = historical_edge_index
-            current_week_test_mask = (data.time_stamp == current_week) & (data.y != 2)
-            if not current_week_test_mask.any():
-                continue
-            test_loader = NeighborLoader(
-                step_data, num_neighbors=[100, 100], batch_size=2048,
-                input_nodes=current_week_test_mask, shuffle=False,
-            )
-            for batch in test_loader:
-                batch = batch.to(device)
-                out = trained_model(batch.x, batch.edge_index)
-                target_out = out[: batch.batch_size]
-                probs = F.softmax(target_out, dim=1)[:, 1].cpu().numpy()
-                trues = batch.y[: batch.batch_size].cpu().numpy()
-                all_probas.extend(probs)
-                all_trues.extend(trues)
-                del batch, out, target_out
-    return np.array(all_trues), np.array(all_probas)
-
-def find_optimal_threshold(y_true, y_proba):
-    precisions, recalls, thresholds = precision_recall_curve(y_true, y_proba)
-    f1_scores = np.divide(
-        2 * (precisions * recalls),
-        (precisions + recalls),
-        out=np.zeros_like(precisions),
-        where=(precisions + recalls) != 0
-    )
-    optimal_idx = np.argmax(f1_scores)
-    if optimal_idx == len(thresholds):
-        return thresholds[-1]
-    return thresholds[optimal_idx]
-
-
-def objective(trial, data, in_channels, out_channels, device):
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    set_seed(1)
-
-    hidden_channels = trial.suggest_categorical("hidden_channels", [32, 64, 128])
-    aggr = trial.suggest_categorical("aggr", ["mean", "add"])
-    dropout = trial.suggest_float("dropout", 0.3, 0.6, step=0.1)
-    n1 = trial.suggest_categorical("n1", [10, 15, 25])
-    n2 = trial.suggest_categorical("n2", [5, 10, 15])
-    
-    model = GraphSAGEModel(in_channels, hidden_channels, out_channels, dropout=dropout, aggr=aggr).to(device)
-    
-    _, val_f1 = train_graphsage(
-        model=model, data=data, epochs=60, lr=0.001, patience=10, 
-        device=device, use_scheduler=True, train_num_neighbors=[n1, n2]
-    )
-    return val_f1
-
-def main():
-    set_seed(1)
+def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[INFO] Urządzenie obliczeniowe: {device}")
 
-    all_metrics = []
+    n_trials = 30
+
+    all_global_results: List[Dict[str, Any]] = []
+    all_per_step_dfs: List[pd.DataFrame] = []
+    all_trials_dfs: List[pd.DataFrame] = []
+
+    best_overall_val_pr_auc = -1.0
+    best_overall_payload: Optional[Dict[str, Any]] = None
 
     for graph_type in ["directed", "undirected"]:
-        print("\n" + "#"*80)
-        print(f"Experiments for: {graph_type.upper()} graph.")
-        print("#"*80)
-        
         data = load_processed_data_graphsage(graph_type=graph_type)
-        in_channels = data.x.shape[1]
-        out_channels = 2
+        step_cache = build_step_subgraphs(data, device=device)
+        in_channels = int(data.x.shape[1])
 
-        print("\n" + "="*80)
-        print(f"STEP 1: Baseline GraphSAGE ({graph_type.upper()})")
-        print("="*80)
-        set_seed(1)
-        model_baseline = GraphSAGEModel(in_channels, 64, out_channels, dropout=0.5).to(device)
-        trained_model_baseline, _ = train_graphsage(
-            model=model_baseline, data=data, epochs=100, lr=0.001, patience=20, device=device, use_scheduler=False
+        # Podgrafy treningowe: 1-28 (pod próg na 29-34) oraz 1-34 (Baseline i finalny refit)
+        train_sub_1_28 = extract_range_subgraph(data, 1, HP_END_STEP, device)
+        train_sub_1_34 = extract_range_subgraph(data, 1, TRAIN_END_STEP, device)
+
+        for arch_name in ["2-Layer-Base", "3-Layer-Residual"]:
+            exp_tag = f"{arch_name}_{graph_type}"
+
+            # =================================================================
+            # STEP 1: Batch Baseline (domyślne parametry, trening 1-34, próg = 0.5)
+            # =================================================================
+            print("\n" + "=" * 75)
+            print(
+                f"STEP 1: Batch Baseline {exp_tag} "
+                f"(hidden=64, epochs=100, lr=1e-3, Threshold={DEFAULT_THRESHOLD})"
+            )
+            print("=" * 75)
+
+            set_seed(RANDOM_SEED)
+            baseline_model = build_graphsage_model(
+                arch_name=arch_name,
+                in_channels=in_channels,
+                hidden_channels=64,
+                dropout=0.5,
+                aggr="mean",
+            ).to(device)
+            baseline_model = train_full_batch_graphsage(
+                model=baseline_model,
+                train_subgraph=train_sub_1_34,
+                epochs=100,
+                lr=1e-3,
+                weight_decay=5e-4,
+            )
+
+            test_y, base_test_proba, test_steps = predict_range_steps(
+                baseline_model, data, 35, 49, device, step_cache=step_cache
+            )
+            res_s1, ps_s1 = evaluate_batch_stage(
+                stage_name=f"1_Batch_Baseline_{exp_tag}",
+                threshold=DEFAULT_THRESHOLD,
+                y_true=test_y,
+                y_proba=base_test_proba,
+                steps=test_steps,
+            )
+            all_global_results.append(res_s1)
+            all_per_step_dfs.append(ps_s1)
+
+            # =================================================================
+            # STEP 2: Optymalizacja hiperparametrów (Optuna TPE, 4-fold CV na 1-28, PR-AUC)
+            # =================================================================
+            print("\n" + "=" * 75)
+            print(
+                f"STEP 2: Optuna TPE ({n_trials} prób) dla Batch {exp_tag} "
+                f"(4-fold Temporal CV 1-{HP_END_STEP}, PR-AUC)"
+            )
+            print("=" * 75)
+
+            best_params, trials_df = tune_batch_graphsage(
+                data=data,
+                in_channels=in_channels,
+                arch_name=arch_name,
+                device=device,
+                step_cache=step_cache,
+                n_trials=n_trials,
+                random_state=RANDOM_SEED,
+            )
+            trials_df.insert(0, "graph_type", graph_type)
+            trials_df.insert(0, "arch_name", arch_name)
+            all_trials_dfs.append(trials_df)
+
+            # Refit finalnego modelu na pełnych krokach 1-34 przed ewaluacją na 35-49
+            set_seed(RANDOM_SEED)
+            final_model = build_graphsage_model(
+                arch_name=arch_name,
+                in_channels=in_channels,
+                hidden_channels=best_params["hidden_channels"],
+                dropout=best_params["dropout"],
+                aggr=best_params["aggr"],
+            ).to(device)
+            final_model = train_full_batch_graphsage(
+                model=final_model,
+                train_subgraph=train_sub_1_34,
+                epochs=best_params["epochs"],
+                lr=best_params["lr"],
+                weight_decay=best_params["weight_decay"],
+            )
+
+            # Predykcje na 35-49 liczymy RAZ i wykorzystujemy również w Step 3
+            _, tuned_test_proba, _ = predict_range_steps(
+                final_model, data, 35, 49, device, step_cache=step_cache
+            )
+            res_s2, ps_s2 = evaluate_batch_stage(
+                stage_name=f"2_Batch_Tuned_{exp_tag}",
+                threshold=DEFAULT_THRESHOLD,
+                y_true=test_y,
+                y_proba=tuned_test_proba,
+                steps=test_steps,
+            )
+            all_global_results.append(res_s2)
+            all_per_step_dfs.append(ps_s2)
+
+            # =================================================================
+            # STEP 3: Optymalizacja progu decyzyjnego (refit 1-28 -> rozłączne Val 29-34, Max F1)
+            # =================================================================
+            print("\n" + "=" * 75)
+            print(
+                f"STEP 3: Optymalizacja progu decyzyjnego (Batch {exp_tag}, "
+                f"Max F1 na Val {HP_END_STEP + 1}-{TRAIN_END_STEP})"
+            )
+            print("=" * 75)
+
+            set_seed(RANDOM_SEED)
+            thresh_model = build_graphsage_model(
+                arch_name=arch_name,
+                in_channels=in_channels,
+                hidden_channels=best_params["hidden_channels"],
+                dropout=best_params["dropout"],
+                aggr=best_params["aggr"],
+            ).to(device)
+            thresh_model = train_full_batch_graphsage(
+                model=thresh_model,
+                train_subgraph=train_sub_1_28,
+                epochs=best_params["epochs"],
+                lr=best_params["lr"],
+                weight_decay=best_params["weight_decay"],
+            )
+
+            val_thresh_y, val_thresh_proba, _ = predict_range_steps(
+                thresh_model, data, HP_END_STEP + 1, TRAIN_END_STEP, device, step_cache=step_cache
+            )
+
+            best_threshold, best_val_f1 = find_best_threshold(val_thresh_y, val_thresh_proba)
+            print(
+                f"Optymalny próg (Batch {exp_tag}, Val {HP_END_STEP + 1}-{TRAIN_END_STEP}): "
+                f"{best_threshold:.4f} (Val F1 = {best_val_f1:.4f})"
+            )
+
+            res_s3, ps_s3 = evaluate_batch_stage(
+                stage_name=f"3_Batch_Final_{exp_tag}",
+                threshold=best_threshold,
+                y_true=test_y,
+                y_proba=tuned_test_proba,
+                steps=test_steps,
+            )
+            all_global_results.append(res_s3)
+            all_per_step_dfs.append(ps_s3)
+
+            current_val_pr_auc = float(trials_df.loc[0, "val_pr_auc"])
+            if current_val_pr_auc > best_overall_val_pr_auc:
+                best_overall_val_pr_auc = current_val_pr_auc
+                best_overall_payload = {
+                    "arch_name": arch_name,
+                    "graph_type": graph_type,
+                    "in_channels": in_channels,
+                    "model_state_dict": {
+                        k: v.detach().cpu() for k, v in final_model.state_dict().items()
+                    },
+                    "threshold": best_threshold,
+                    "best_params": best_params,
+                    "val_pr_auc": current_val_pr_auc,
+                    "val_f1_at_threshold": best_val_f1,
+                }
+
+    # =========================================================================
+    # PODSUMOWANIE I ZAPIS DO OSOBNYCH PLIKÓW BATCH
+    # =========================================================================
+    df_metrics = pd.DataFrame(all_global_results)
+    priority_cols = ["step_name", "threshold"]
+    cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]
+    df_metrics = df_metrics[cols]
+
+    df_per_step = pd.concat(all_per_step_dfs, ignore_index=True)
+    df_trials = pd.concat(all_trials_dfs, ignore_index=True)
+
+    print("\n=== WYNIKI GLOBALNE — BATCH GRAPHSAGE (KROKI 35-49) ===")
+    print(df_metrics.round(4).to_string(index=False))
+
+    output_models_dir = ROOT_DIR / "outputs" / "models"
+    output_models_dir.mkdir(parents=True, exist_ok=True)
+    model_path = output_models_dir / "best_graphsage_batch_model.pt"
+
+    if best_overall_payload is not None:
+        torch.save(best_overall_payload, model_path)
+        print(
+            f"\nNajlepszy model Batch ogółem (Temporal CV 17-28 Mean PR-AUC = "
+            f"{best_overall_val_pr_auc:.4f}): "
+            f"{best_overall_payload['arch_name']} ({best_overall_payload['graph_type']})"
         )
-        y_test_s1, y_proba_s1 = get_inductive_test_predictions(trained_model_baseline, data, device)
-        res_step1 = evaluate_model(y_test_s1, (y_proba_s1 >= 0.5).astype(int), y_proba_s1, f"1_Baseline_Constant_LR_{graph_type.capitalize()}")
-        res_step1["step_name"] = f"1_Baseline_{graph_type.capitalize()}"
-        all_metrics.append(res_step1)
-
-        print("\n" + "="*80)
-        print(f"STEP 2:  ({graph_type.upper()}) LR Scheduler")
-        print("="*80)
-        set_seed(1) 
-        model_scheduler = GraphSAGEModel(in_channels, 64, out_channels, dropout=0.5).to(device)
-        trained_model_scheduler, _ = train_graphsage(
-            model=model_scheduler, data=data, epochs=100, lr=0.001, patience=20, device=device, use_scheduler=True
-        )
-        y_test_s2, y_proba_s2 = get_inductive_test_predictions(trained_model_scheduler, data, device)
-        res_step2 = evaluate_model(y_test_s2, (y_proba_s2 >= 0.5).astype(int), y_proba_s2, f"2_Optimized_LRScheduler_{graph_type.capitalize()}")
-        res_step2["step_name"] = f"2_LRScheduler_{graph_type.capitalize()}"
-        all_metrics.append(res_step2)
-
-
-        print("\n" + "="*80)
-        print(f"STEP 3: optimize parameters ({graph_type.upper()})")
-        print("="*80)
-        
-        optuna.logging.set_verbosity(optuna.logging.WARNING)
-        sampler = optuna.samplers.TPESampler(seed=1)
-        study = optuna.create_study(direction="maximize", sampler=sampler)
-
-        study.optimize(lambda trial: objective(trial, data, in_channels, out_channels, device), n_trials=10, show_progress_bar=True)
-        
-        best_p = study.best_params
-        print(f"\n Best found parameters: {best_p}")
-        
-        print("\nTraining model with new parameters.")
-        set_seed(1)
-        model_optuna = GraphSAGEModel(
-            in_channels, hidden_channels=best_p["hidden_channels"], 
-            out_channels=out_channels, dropout=best_p["dropout"], aggr=best_p["aggr"]
-        ).to(device)
-        
-        trained_model_optuna, _ = train_graphsage(
-            model=model_optuna, data=data, epochs=100, lr=0.001, patience=20, 
-            device=device, use_scheduler=True, train_num_neighbors=[best_p["n1"], best_p["n2"]]
-        )
-        
-        y_test_s3, y_proba_s3 = get_inductive_test_predictions(trained_model_optuna, data, device)
-        res_step3 = evaluate_model(y_test_s3, (y_proba_s3 >= 0.5).astype(int), y_proba_s3, f"3_Optuna_Structure_{graph_type.capitalize()}")
-        res_step3["step_name"] = f"3_Structure_{graph_type.capitalize()}"
-        all_metrics.append(res_step3)
-        
-
-        print("\n" + "="*80)
-        print(f"STEP 4: Focal Loss ({graph_type.upper()})")
-        print("="*80)
-        set_seed(1)
-        model_focal = GraphSAGEModel(
-            in_channels, hidden_channels=best_p["hidden_channels"], 
-            out_channels=out_channels, dropout=best_p["dropout"], aggr=best_p["aggr"]
-        ).to(device)
-        
-        trained_model_focal, _ = train_graphsage(
-            model=model_focal, data=data, epochs=100, lr=0.001, patience=20, 
-            device=device, use_scheduler=True, train_num_neighbors=[best_p["n1"], best_p["n2"]],
-            use_focal_loss=True
-        )
-        
-        y_test_s4, y_proba_s4 = get_inductive_test_predictions(trained_model_focal, data, device)
-        res_step4 = evaluate_model(y_test_s4, (y_proba_s4 >= 0.5).astype(int), y_proba_s4, f"4_FocalLoss_{graph_type.capitalize()}")
-        res_step4["step_name"] = f"4_FocalLoss_{graph_type.capitalize()}"
-        all_metrics.append(res_step4)
-
-
-        print("\n" + "="*80)
-        print(f"STEP 5: Optimizing Threshold with validating data ({graph_type.upper()})")
-        print("="*80)
-
-        y_val_true, y_val_proba = get_inductive_val_predictions(trained_model_focal, data, device)
-
-        optimal_threshold = find_optimal_threshold(y_val_true, y_val_proba)
-        print(f"\nBest threshold: {optimal_threshold:.4f}")
-        
-        y_pred_s5 = (y_proba_s4 >= optimal_threshold).astype(int)
-        res_step5 = evaluate_model(y_test_s4, y_pred_s5, y_proba_s4, f"5_Optimized_Threshold_{graph_type.capitalize()}")
-        res_step5["step_name"] = f"5_Threshold_{graph_type.capitalize()}"
-        all_metrics.append(res_step5)
-
+        print(f"Zapisano model:         {model_path}")
 
     output_metrics_dir = ROOT_DIR / "outputs" / "metrics"
-    os.makedirs(output_metrics_dir, exist_ok=True)
-    df_metrics = pd.DataFrame(all_metrics)
-    cols = ["step_name"] + [col for col in df_metrics.columns if col != "step_name"]
-    df_metrics[cols].to_csv(output_metrics_dir / "graphsage_incremental_metrics.csv", index=False)
+    output_metrics_dir.mkdir(parents=True, exist_ok=True)
+
+    metrics_path = output_metrics_dir / "graphsage_batch_metrics.csv"
+    per_step_path = output_metrics_dir / "graphsage_batch_per_step.csv"
+    trials_path = output_metrics_dir / "graphsage_batch_optuna_trials.csv"
+
+    df_metrics.to_csv(metrics_path, index=False)
+    df_per_step.to_csv(per_step_path, index=False)
+    df_trials.to_csv(trials_path, index=False)
+
+    print(f"Zapisano metryki:       {metrics_path}")
+    print(f"Zapisano per-step:      {per_step_path}")
+    print(f"Zapisano próby Optuny:  {trials_path}")
+
 
 if __name__ == "__main__":
     main()

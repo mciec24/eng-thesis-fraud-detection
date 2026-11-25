@@ -1,92 +1,138 @@
-import optuna
+from typing import Any, Dict, List, Tuple
+import warnings
+
 import numpy as np
+import optuna
+from optuna.samplers import TPESampler
 import pandas as pd
 from sklearn.metrics import average_precision_score
-from optuna.samplers import TPESampler 
-from models.base_models import create_xgboost_pipeline, get_temporal_cv_splits
-from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 
-def find_best_xgboost_parameters(X_train: pd.DataFrame, y_train: pd.Series, n_trials: int = 30):
-    custom_cv = get_temporal_cv_splits(X_train, n_splits=5)
-    def objective(trial):
-        params = {
-            'model__n_estimators': trial.suggest_int('model__n_estimators', 100, 1000), 
-            'model__max_depth': trial.suggest_int('model__max_depth', 3, 7),
-            'model__learning_rate': trial.suggest_float('model__learning_rate', 0.01, 0.3, log=True),
-            'model__subsample': trial.suggest_float('model__subsample', 0.5, 1.0),
-            'model__colsample_bytree': trial.suggest_float('model__colsample_bytree', 0.5, 1.0)
+from models.base_models import create_xgboost_pipeline
+
+
+def find_best_xgboost_parameters(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    custom_cv: List[Tuple[np.ndarray, ...]],
+    n_trials: int = 50,
+    random_state: int = 1,
+) -> Tuple[Pipeline, Dict[str, Any], pd.DataFrame]:
+    """
+    Optymalizuje hiperparametry wsadowego XGBoosta za pomocą Optuny (TPE)
+    w walidacji czasowej na krokach 1-28 ([train, val_opt]):
+    - fold[0]: trening,
+    - fold[1]: ocena PR-AUC dla Optuny (średnia makro po 4 blokach: 17-19, 20-22, 23-25, 26-28).
+    Kroki 29-34 pozostają nietknięte pod dobór progu decyzyjnego w Step 3.
+    """
+    if not X_train.index.equals(y_train.index):
+        raise ValueError("X_train i y_train muszą mieć identyczne indeksy.")
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    trial_rows: List[Dict[str, Any]] = []
+
+    def objective(trial: optuna.Trial) -> float:
+        params: Dict[str, Any] = {
+            "model__n_estimators": trial.suggest_int("model__n_estimators", 50, 500),
+            "model__max_depth": trial.suggest_int("model__max_depth", 2, 8),
+            "model__learning_rate": trial.suggest_float("model__learning_rate", 0.01, 0.3, log=True),
+            "model__min_child_weight": trial.suggest_float("model__min_child_weight", 1.0, 20.0, log=True),
+            "model__subsample": trial.suggest_float("model__subsample", 0.6, 1.0),
+            "model__colsample_bytree": trial.suggest_float("model__colsample_bytree", 0.4, 1.0),
+            "model__reg_lambda": trial.suggest_float("model__reg_lambda", 0.1, 20.0, log=True),
         }
-        
-        scores = []
-        best_iters = [] 
-        
-        for train_idx, val_idx in custom_cv:
+
+        scores: List[float] = []
+
+        for fold_idx, fold in enumerate(custom_cv):
+            train_idx, val_opt_idx = fold[0], fold[1]
 
             X_f_train, y_f_train = X_train.iloc[train_idx], y_train.iloc[train_idx]
-            
-            val_es_idx, val_opt_idx = train_test_split(val_idx, test_size=0.5, shuffle=False)
-            
-            X_f_val_es, y_f_val_es = X_train.iloc[val_es_idx], y_train.iloc[val_es_idx]
             X_f_val_opt, y_f_val_opt = X_train.iloc[val_opt_idx], y_train.iloc[val_opt_idx]
-            
-            pos_count = (y_f_train == 1).sum()
-            if pos_count == 0: 
+
+            if (y_f_train == 1).sum() == 0 or (y_f_val_opt == 1).sum() == 0:
+                warnings.warn(
+                    f"Pominięto fold {fold_idx} w trialu {trial.number}: brak klasy pozytywnej.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 continue
-                
-            fold_scale_weight = (y_f_train == 0).sum() / pos_count
-            
-            pipeline = create_xgboost_pipeline(scale_pos_weight=fold_scale_weight, random_seed=1)
-            pipeline.set_params(**params)
-            
-            pipeline.named_steps['model'].set_params(early_stopping_rounds=50)
-            
-            preprocessor = pipeline[:-1]
-            xgb_model = pipeline.named_steps['model']
 
-            X_train_transformed = preprocessor.fit_transform(X_f_train, y_f_train)
-
-            X_val_es_transformed = preprocessor.transform(X_f_val_es)
-            X_val_opt_transformed = preprocessor.transform(X_f_val_opt)
-
-            xgb_model.fit(
-                X_train_transformed, y_f_train,
-                eval_set=[(X_val_es_transformed, y_f_val_es)],
-                verbose=False
+            pipeline = create_xgboost_pipeline(
+                scale_pos_weight=1.0,
+                random_seed=random_state * 100 + fold_idx,
             )
+            pipeline.set_params(**params)
+            pipeline.fit(X_f_train, y_f_train)
 
-            fold_proba = xgb_model.predict_proba(X_val_opt_transformed)[:, 1]
-            
-            if (y_f_val_opt == 1).sum() > 0:
-                scores.append(average_precision_score(y_f_val_opt, fold_proba))
-            
-            best_iters.append(xgb_model.best_iteration)
-            
-        opt_n_trees = int(np.mean(best_iters)) if best_iters else params['model__n_estimators']
-        trial.set_user_attr("optimal_n_estimators", opt_n_trees)
-            
-        return np.mean(scores) if scores else 0.0
+            fold_proba = pipeline.predict_proba(X_f_val_opt)[:, 1]
+            if not np.isfinite(fold_proba).all():
+                trial_rows.append(
+                    {
+                        "trial_number": trial.number,
+                        "val_pr_auc": np.nan,
+                        "status": "DIVERGED",
+                        **{k.replace("model__", ""): v for k, v in params.items()},
+                    }
+                )
+                raise optuna.TrialPruned("Non-finite probabilities")
 
-    print("Starting Bayesian optimization (Optuna)")
-    sampler = TPESampler(seed=1) 
-    study = optuna.create_study(direction='maximize', sampler=sampler)
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=True)
+            scores.append(float(average_precision_score(y_f_val_opt, fold_proba)))
 
-    print(f"\nBest PR-AUC score on validation: {study.best_value:.4f}")
-    print(f"Best original hyperparameters: {study.best_params}")
+        mean_pr_auc = float(np.mean(scores)) if scores else 0.0
+        trial_rows.append(
+            {
+                "trial_number": trial.number,
+                "val_pr_auc": mean_pr_auc,
+                "status": "COMPLETE",
+                **{k.replace("model__", ""): v for k, v in params.items()},
+            }
+        )
 
-    neg_class_count = (y_train == 0).sum()
-    pos_class_count = (y_train == 1).sum()
-    scale_weight = neg_class_count / pos_class_count
+        print(
+            f"[{trial.number + 1:02d}/{n_trials}] Val PR-AUC: {mean_pr_auc:.4f} | "
+            f"trees={params['model__n_estimators']:3d}, depth={params['model__max_depth']}, "
+            f"lr={params['model__learning_rate']:.4f}, mcw={params['model__min_child_weight']:.2f}, "
+            f"sub={params['model__subsample']:.2f}, col={params['model__colsample_bytree']:.2f}, "
+            f"lam={params['model__reg_lambda']:.2f}"
+        )
+        return mean_pr_auc
 
-    best_params_fixed = study.best_params.copy()
-    best_params_fixed['model__n_estimators'] = study.best_trial.user_attrs["optimal_n_estimators"]
-    
-    print(f"Updated number of n_estimators to prevent overfitting: {best_params_fixed['model__n_estimators']}")
+    sampler = TPESampler(seed=random_state)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
 
-    best_pipeline = create_xgboost_pipeline(scale_pos_weight=scale_weight, random_seed=1)
-    best_pipeline.set_params(**best_params_fixed)
-    
-    print("\nTraining the final model on the entire training dataset")
-    best_pipeline.fit(X_train, y_train)
+    # Próba nr 0 = punkt bazowy (gwarantuje wynik nie gorszy niż Baseline)
+    study.enqueue_trial(
+        {
+            "model__n_estimators": 100,
+            "model__max_depth": 6,
+            "model__learning_rate": 0.1,
+            "model__min_child_weight": 1.0,
+            "model__subsample": 1.0,
+            "model__colsample_bytree": 1.0,
+            "model__reg_lambda": 1.0,
+        }
+    )
 
-    return best_pipeline
+    study.optimize(objective, n_trials=n_trials)
+
+    completed_trials = [
+        t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+    ]
+    if not completed_trials:
+        raise RuntimeError("Żadna próba w Optunie nie zakończyła się poprawnie.")
+
+    best_params = study.best_params.copy()
+    print(f"\n>>> Najlepszy Val PR-AUC (Temporal CV): {study.best_value:.4f}")
+    print(f">>> Najlepsze parametry: {best_params}")
+
+    best_pipeline = create_xgboost_pipeline(scale_pos_weight=1.0, random_seed=random_state)
+    best_pipeline.set_params(**best_params)
+
+    trials_df = (
+        pd.DataFrame(trial_rows)
+        .sort_values(by="val_pr_auc", ascending=False, na_position="last", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+    return best_pipeline, best_params, trials_df
