@@ -1,6 +1,7 @@
 import argparse
 from pathlib import Path
 import sys
+import time
 from typing import Any, Callable, Dict, List, Tuple
 import warnings
 
@@ -8,19 +9,24 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, clone
-from sklearn.metrics import average_precision_score
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score
+import torch
 
 SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
+from data.data_gnn import load_processed_data_graphsage
 from data.prepare_and_save_data import load_processed_data
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold
 from models.base_models import create_logistic_regression_pipeline, create_xgboost_pipeline
+from models.graph_utils import build_step_subgraphs, extract_subgraph, predict_range_steps
+from models.incremental_graphsage import IncrementalGraphSAGE
 from models.incremental_logreg import IncrementalLogReg
 from models.incremental_xgboost import IncrementalXGBoost
 from training.retrain_batch import retrain_predict_steps
+from training.train_graphsage import fit_graphsage, retrain_predict_graph_steps
 
 ROOT_DIR = SRC_DIR.parent
 MODELS_DIR = ROOT_DIR / "outputs" / "models"
@@ -50,17 +56,8 @@ def check_step35(frozen_proba: np.ndarray, online_proba: np.ndarray, steps: np.n
             RuntimeWarning,
         )
 
+
 # MODELE TABELARYCZNE (LogReg, XGBoost)
-def load_tabular_data():
-    X_train, y_train, X_test, y_test = load_processed_data()
-    # Identyczne sortowanie jak w głównych skryptach
-    X_train = X_train.sort_values("time_stamp", kind="mergesort")
-    y_train = y_train.loc[X_train.index]
-    X_test = X_test.sort_values("time_stamp", kind="mergesort")
-    y_test = y_test.loc[X_test.index]
-    return X_train, y_train, X_test, y_test
-
-
 def run_tabular_batch(estimator: BaseEstimator, X_train, y_train, X_test, y_test) -> RunOutput:
     """Model 1-28 -> próg na 29-34; model 1-34 -> test 35-49 (bez aktualizacji)."""
     mask = X_train["time_stamp"] <= HP_END_STEP
@@ -119,86 +116,41 @@ def run_tabular_incremental(model, X_train, y_train, X_test, y_test, tag: str) -
     }
 
 
-# GRAPHSAGE (importy leniwe — część tabelaryczna działa bez PyTorcha)
+# GRAPHSAGE
 def run_gnn_batch(ctx: Dict[str, Any], seed: int) -> RunOutput:
-    from models.incremental_graphsage import set_seed
-    from training.train_graphsage import (
-        build_graphsage_model, extract_range_subgraph, predict_range_steps,
-        train_full_batch_graphsage,
-    )
-
+    """Model 1-28 -> próg na 29-34; model 1-34 -> test 35-49 (bez aktualizacji)."""
     data, step_cache, device = ctx["data"], ctx["step_cache"], ctx["device"]
-    params, arch_name, in_channels = ctx["params"], ctx["arch_name"], ctx["in_channels"]
 
     def fit(start: int, end: int):
-        sub = extract_range_subgraph(data, start, end, device)
-        set_seed(seed)
-        model = build_graphsage_model(
-            arch_name=arch_name, in_channels=in_channels,
-            hidden_channels=params["hidden_channels"], dropout=params["dropout"],
-            aggr=params["aggr"],
-        ).to(device)
-        return train_full_batch_graphsage(
-            model=model, train_subgraph=sub, epochs=params["epochs"],
-            lr=params["lr"], weight_decay=params["weight_decay"],
+        return fit_graphsage(
+            extract_subgraph(data, start, end, device),
+            ctx["arch_name"], ctx["in_channels"], ctx["params"], seed, device,
         )
 
-    thr_model = fit(1, HP_END_STEP)
     thr_y, thr_proba, _ = predict_range_steps(
-        thr_model, data, HP_END_STEP + 1, TRAIN_END_STEP, device, step_cache=step_cache
+        fit(1, HP_END_STEP), data, HP_END_STEP + 1, TRAIN_END_STEP, device, step_cache=step_cache
     )
-    final_model = fit(1, TRAIN_END_STEP)
     test_y, test_proba, test_steps = predict_range_steps(
-        final_model, data, TEST_START_STEP, TEST_END_STEP, device, step_cache=step_cache
+        fit(1, TRAIN_END_STEP), data, TEST_START_STEP, TEST_END_STEP, device, step_cache=step_cache
     )
     return thr_y, thr_proba, test_y, test_proba, test_steps
 
 
-def _gnn_retrain_range(ctx: Dict[str, Any], seed: int, start: int, end: int):
-    import torch
-    from models.incremental_graphsage import set_seed
-    from training.train_graphsage import (
-        build_graphsage_model, extract_range_subgraph, predict_range_steps,
-        train_full_batch_graphsage,
-    )
-
-    data, step_cache, device = ctx["data"], ctx["step_cache"], ctx["device"]
-    params, arch_name, in_channels = ctx["params"], ctx["arch_name"], ctx["in_channels"]
-    y_all: List[int] = []
-    p_all: List[float] = []
-    s_all: List[int] = []
-    for step in range(start, end + 1):
-        sub = extract_range_subgraph(data, 1, step - 1, device)
-        set_seed(seed)
-        model = build_graphsage_model(
-            arch_name=arch_name, in_channels=in_channels,
-            hidden_channels=params["hidden_channels"], dropout=params["dropout"],
-            aggr=params["aggr"],
-        ).to(device)
-        model = train_full_batch_graphsage(
-            model=model, train_subgraph=sub, epochs=params["epochs"],
-            lr=params["lr"], weight_decay=params["weight_decay"],
-        )
-        y, p, s = predict_range_steps(model, data, step, step, device, step_cache=step_cache)
-        y_all.extend(y.tolist())
-        p_all.extend(p.tolist())
-        s_all.extend(s.tolist())
-        del model, sub
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    return np.array(y_all), np.array(p_all), np.array(s_all)
-
-
 def run_gnn_retrained(ctx: Dict[str, Any], seed: int) -> RunOutput:
-    thr_y, thr_proba, _ = _gnn_retrain_range(ctx, seed, HP_END_STEP + 1, TRAIN_END_STEP)
-    test_y, test_proba, test_steps = _gnn_retrain_range(ctx, seed, TEST_START_STEP, TEST_END_STEP)
+    """Ponowne trenowanie krok po kroku (okno rosnące): na 29-34 (próg) i na 35-49 (test)."""
+    common = (ctx["data"], ctx["arch_name"], ctx["in_channels"], ctx["params"])
+    kwargs = dict(step_cache=ctx["step_cache"], random_state=seed, verbose=False)
+    thr_y, thr_proba, _ = retrain_predict_graph_steps(
+        *common, HP_END_STEP + 1, TRAIN_END_STEP, ctx["device"], **kwargs
+    )
+    test_y, test_proba, test_steps = retrain_predict_graph_steps(
+        *common, TEST_START_STEP, TEST_END_STEP, ctx["device"], **kwargs
+    )
     return thr_y, thr_proba, test_y, test_proba, test_steps
 
 
 def run_gnn_incremental(ctx: Dict[str, Any], seed: int) -> MultiRunOutput:
     """Jeden przebieg IncrementalGraphSAGE daje warianty Online i Frozen (jak w run_tabular_incremental)."""
-    from models.incremental_graphsage import IncrementalGraphSAGE
-
     data, step_cache, device = ctx["data"], ctx["step_cache"], ctx["device"]
     model = IncrementalGraphSAGE(
         in_channels=ctx["in_channels"], arch_name=ctx["arch_name"], **ctx["params"],
@@ -233,10 +185,6 @@ def run_gnn_incremental(ctx: Dict[str, Any], seed: int) -> MultiRunOutput:
 
 
 def load_gnn_context(payload_path: Path, cache: Dict[str, Any]) -> Dict[str, Any]:
-    import torch
-    from data.data_gnn import load_processed_data_graphsage
-    from models.incremental_graphsage import build_step_subgraphs
-
     if not payload_path.exists():
         raise FileNotFoundError(f"Brak {payload_path}. Najpierw uruchom główny skrypt GraphSAGE.")
     payload = torch.load(payload_path, weights_only=False, map_location="cpu")
@@ -252,25 +200,10 @@ def load_gnn_context(payload_path: Path, cache: Dict[str, Any]) -> Dict[str, Any
         "in_channels": int(payload["in_channels"]), "params": payload["best_params"],
     }
 
+
 # METRYKI
-def period_metrics(per_step: pd.DataFrame) -> Dict[str, float]:
-    """Metryki dla okresów 35-42 i 43-49 (sumowanie TP/FP/FN, nie uśrednianie F1)."""
-    out: Dict[str, float] = {}
-    for label, cond in [
-        (f"{TEST_START_STEP}_{SHIFT_STEP - 1}", per_step["time_stamp"] < SHIFT_STEP),
-        (f"{SHIFT_STEP}_{TEST_END_STEP}", per_step["time_stamp"] >= SHIFT_STEP),
-    ]:
-        tp = per_step.loc[cond, "tp"].sum()
-        fp = per_step.loc[cond, "fp"].sum()
-        fn = per_step.loc[cond, "fn"].sum()
-        out[f"precision_{label}"] = float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0
-        out[f"recall_{label}"] = float(tp / (tp + fn)) if (tp + fn) > 0 else 0.0
-        out[f"f1_{label}"] = float(2 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 0.0
-    return out
-
-
 def evaluate_run(
-    algorithm: str, variant: str, config: str, seed: int, output: RunOutput
+    algorithm: str, variant: str, config: str, seed: int, output: RunOutput, run_time_s: float
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     thr_y, thr_proba, test_y, test_proba, test_steps = output
     threshold, val_f1 = find_best_threshold(thr_y, thr_proba)
@@ -289,17 +222,25 @@ def evaluate_run(
         "seed": seed,
         "threshold": float(threshold),
         "val_f1_29_34": float(val_f1),
+        # Czas całego przebiegu run_fn(seed); Online i Frozen powstają w jednym przebiegu,
+        # więc mają ten sam czas (łączny dla obu wariantów).
+        "run_time_s": float(run_time_s),
     }
     for key in ["pr_auc", "roc_auc", "f1", "precision", "recall", "specificity", "fpr",
                 "tn", "fp", "fn", "tp"]:
         row[key] = global_res[key]
-    row.update(period_metrics(per_step))
 
+    # Metryki okresów: predykcje z całego okresu łącznie (= suma macierzy pomyłek kroków).
     for label, period_mask in [
         (f"{TEST_START_STEP}_{SHIFT_STEP - 1}", test_steps < SHIFT_STEP),
         (f"{SHIFT_STEP}_{TEST_END_STEP}", test_steps >= SHIFT_STEP),
     ]:
         yt = test_y[period_mask]
+        yp = (test_proba[period_mask] >= threshold).astype(int)
+
+        row[f"precision_{label}"] = float(precision_score(yt, yp, zero_division=0))
+        row[f"recall_{label}"] = float(recall_score(yt, yp, zero_division=0))
+        row[f"f1_{label}"] = float(f1_score(yt, yp, zero_division=0))
         row[f"pr_auc_{label}"] = (
             float(average_precision_score(yt, test_proba[period_mask]))
             if 0 < yt.sum() < len(yt)
@@ -311,6 +252,7 @@ def evaluate_run(
     per_step.insert(0, "seed", seed)
     per_step.insert(0, "algorithm", algorithm)
     return row, per_step
+
 
 # MAIN
 def parse_args() -> argparse.Namespace:
@@ -336,7 +278,7 @@ def main() -> None:
     jobs: List[Tuple[str, str, List[str], Callable[[int], MultiRunOutput]]] = []
 
     if "lr" in args.algorithms or "xgb" in args.algorithms:
-        X_train, y_train, X_test, y_test = load_tabular_data()
+        X_train, y_train, X_test, y_test = load_processed_data()
         tab = (X_train, y_train, X_test, y_test)
 
     if "lr" in args.algorithms:
@@ -402,9 +344,18 @@ def main() -> None:
             print("\n" + "=" * 75)
             print(f"{algorithm} | {' + '.join(variants)} | seed = {seed}")
             print("=" * 75)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
             outputs = run_fn(seed)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            run_time_s = time.perf_counter() - t0
+            print(f"Czas przebiegu: {run_time_s:.1f} s")
             for variant in variants:
-                row, per_step = evaluate_run(algorithm, variant, config, seed, outputs[variant])
+                row, per_step = evaluate_run(
+                    algorithm, variant, config, seed, outputs[variant], run_time_s
+                )
                 rows.append(row)
                 per_step_dfs.append(per_step)
 
@@ -415,6 +366,7 @@ def main() -> None:
         "pr_auc", "roc_auc", "f1", "precision", "recall", "threshold",
         f"pr_auc_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"pr_auc_{SHIFT_STEP}_{TEST_END_STEP}",
         f"f1_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"f1_{SHIFT_STEP}_{TEST_END_STEP}",
+        "run_time_s",
     ]
     grouped = df_runs.groupby(["algorithm", "variant"], sort=False)[summary_metrics].agg(["mean", "std"])
     grouped.columns = [f"{m}_{stat}" for m, stat in grouped.columns]

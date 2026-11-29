@@ -90,7 +90,7 @@ def run_grid_search(
                 and "nan" not in msg
                 and "infinity" not in msg
             ):
-                raise  # prawdziwy błąd kodu/danych — nie ukrywaj go
+                raise
             mean_pr_auc = np.nan
             status = "DIVERGED"
             status_display = "DIVERGED (Overflow/NaN)"

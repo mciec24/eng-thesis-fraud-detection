@@ -90,7 +90,6 @@ def evaluate_per_step(
     eval_steps: np.ndarray | pd.Series,
     threshold: float,
 ) -> pd.DataFrame:
-    """Liczy metryki oraz macierz pomyłek osobno dla każdego kroku czasowego."""
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
     eval_steps_arr = np.asarray(eval_steps)
@@ -246,6 +245,32 @@ def evaluate_frozen_stage(
         per_step_dfs.append(ps)
 
     return results, pd.concat(per_step_dfs, ignore_index=True), float(frozen_threshold), float(frozen_val_f1)
+
+def evaluate_online_stage(
+    stage_prefix: str,
+    threshold: float,
+    val_y: np.ndarray,
+    val_proba: np.ndarray,
+    val_label: str,
+    test_y: np.ndarray,
+    test_proba: np.ndarray,
+    test_steps: np.ndarray,
+):
+    """Metryki dla walidacji (globalnie) i testu Online (globalnie + krok po kroku)."""
+    res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
+    res_val["threshold"] = float(threshold)
+
+    res_test, per_step_df = evaluate_batch_stage(
+        stage_name=f"{stage_prefix}_Test_Online",
+        threshold=threshold,
+        y_true=test_y,
+        y_proba=test_proba,
+        steps=test_steps,
+    )
+    # evaluate_batch_stage wpisuje variant="Batch" i stage=pełną nazwę — ujednolicamy
+    per_step_df["stage"] = stage_prefix
+    per_step_df["variant"] = "Online"
+    return [res_val, res_test], per_step_df
 
 
 def find_best_threshold(

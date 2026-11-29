@@ -20,29 +20,22 @@ ROOT_DIR = SRC_DIR.parent
 HP_END_STEP = 28
 DEFAULT_THRESHOLD = 0.5
 RANDOM_SEED = 1
-WINDOW_SIZE = None  # None = okno rosnące; np. 10 = okno przesuwne z 10 ostatnich kroków
+WINDOW_SIZE = None
 VARIANT_NAME = "Retrained"
 
 
 def main() -> None:
-    # Hiperparametry bierzemy z wyniku run_experiment_xgb_batch.py (Optuna, Temporal CV 1-28),
-    # żeby wariant Retrained miał dokładnie tę samą konfigurację co Batch.
+
     batch_bundle_path = ROOT_DIR / "outputs" / "models" / "best_xgb_batch_model.pkl"
     if not batch_bundle_path.exists():
         raise FileNotFoundError(
             f"Brak {batch_bundle_path}. Najpierw uruchom skrypt wsadowego XGBoosta."
         )
     batch_bundle = joblib.load(batch_bundle_path)
-    best_params = batch_bundle["best_params"]  # klucze z prefiksem "model__"
-    batch_frozen_model = batch_bundle["model"]  # model wsadowy wytrenowany na 1-34
+    best_params = batch_bundle["best_params"] 
+    batch_frozen_model = batch_bundle["model"]
 
     X_train, y_train, X_test, y_test = load_processed_data()
-
-    # Identyczne sortowanie jak w skrypcie wsadowym i wariancie Incremental
-    X_train = X_train.sort_values("time_stamp", kind="mergesort")
-    y_train = y_train.loc[X_train.index]
-    X_test = X_test.sort_values("time_stamp", kind="mergesort")
-    y_test = y_test.loc[X_test.index]
 
     y_test_np = y_test.to_numpy()
     steps_test_np = X_test["time_stamp"].to_numpy()
@@ -54,7 +47,6 @@ def main() -> None:
     X_train_hp, y_train_hp = X_train.loc[mask_hp], y_train.loc[mask_hp]
     X_val_thresh, y_val_thresh = X_train.loc[~mask_hp], y_train.loc[~mask_hp]
 
-    # Ta sama konstrukcja co best_model_unfitted w skrypcie wsadowym (scale_pos_weight=1, ten sam seed)
     estimator = create_xgboost_pipeline(
         scale_pos_weight=1.0, random_seed=RANDOM_SEED
     ).set_params(**best_params)
@@ -62,10 +54,6 @@ def main() -> None:
     all_global_results: List[Dict[str, Any]] = []
     all_per_step_dfs: List[pd.DataFrame] = []
 
-    # =========================================================================
-    # PRÓG: retraining na oknie 29-34 (fit na 1..t-1 -> predykcja t)
-    # Symetrycznie do progu w wariancie Online (test-then-train na 29-34).
-    # =========================================================================
     print("\n" + "=" * 75)
     print(f"Batch Retrained XGBoost (okno={window_label}) — dobór progu na {thresh_val_label}")
     print(f"Parametry: {best_params}")
@@ -87,9 +75,6 @@ def main() -> None:
     res_val["threshold"] = float(optimal_threshold)
     all_global_results.append(res_val)
 
-    # =========================================================================
-    # TEST: retraining na krokach 35-49 (fit na 1..t-1 -> predykcja t)
-    # =========================================================================
     print("\n" + "=" * 75)
     print("Batch Retrained XGBoost — predykcje na krokach testowych")
     print("=" * 75)
@@ -101,8 +86,6 @@ def main() -> None:
     assert np.array_equal(steps_test_np, test_steps)
     assert np.array_equal(y_test_np, test_y)
 
-    # Kontrola spójności: krok 35 przewiduje model trenowany na 1-34,
-    # czyli powinien dać te same prawdopodobieństwa co model wsadowy.
     if WINDOW_SIZE is None:
         first_mask = test_steps == test_steps[0]
         frozen_first = batch_frozen_model.predict_proba(X_test.loc[first_mask])[:, 1]
@@ -130,9 +113,7 @@ def main() -> None:
         all_global_results.append(global_res)
         all_per_step_dfs.append(per_step_df)
 
-    # =========================================================================
     # PODSUMOWANIE I ZAPIS
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     df_metrics["window"] = window_label
     priority_cols = ["step_name", "threshold"]

@@ -20,13 +20,11 @@ ROOT_DIR = SRC_DIR.parent
 HP_END_STEP = 28
 DEFAULT_THRESHOLD = 0.5
 RANDOM_SEED = 1
-WINDOW_SIZE = None  # None = okno rosnące; np. 10 = okno przesuwne z 10 ostatnich kroków
+WINDOW_SIZE = None
 VARIANT_NAME = "Retrained"
 
 
 def main() -> None:
-    # Hiperparametr C bierzemy z wyniku run_lr_batch.py (Temporal CV 1-28),
-    # żeby wariant Retrained miał dokładnie tę samą konfigurację co Batch.
     batch_bundle_path = ROOT_DIR / "outputs" / "models" / "best_lr_batch_model.pkl"
     if not batch_bundle_path.exists():
         raise FileNotFoundError(
@@ -34,15 +32,9 @@ def main() -> None:
         )
     batch_bundle = joblib.load(batch_bundle_path)
     best_c = batch_bundle["best_c"]
-    batch_frozen_model = batch_bundle["model"]  # model wsadowy wytrenowany na 1-34
+    batch_frozen_model = batch_bundle["model"]
 
     X_train, y_train, X_test, y_test = load_processed_data()
-
-    # Identyczne sortowanie jak w run_lr_batch.py i wariancie Incremental
-    X_train = X_train.sort_values("time_stamp", kind="mergesort")
-    y_train = y_train.loc[X_train.index]
-    X_test = X_test.sort_values("time_stamp", kind="mergesort")
-    y_test = y_test.loc[X_test.index]
 
     y_test_np = y_test.to_numpy()
     steps_test_np = X_test["time_stamp"].to_numpy()
@@ -61,10 +53,6 @@ def main() -> None:
     all_global_results: List[Dict[str, Any]] = []
     all_per_step_dfs: List[pd.DataFrame] = []
 
-    # =========================================================================
-    # PRÓG: retraining na oknie 29-34 (fit na 1..t-1 -> predykcja t)
-    # Symetrycznie do progu Online w wariancie Incremental (test-then-train na 29-34).
-    # =========================================================================
     print("\n" + "=" * 75)
     print(
         f"Batch Retrained LogReg (C={best_c}, okno={window_label}) — "
@@ -88,9 +76,6 @@ def main() -> None:
     res_val["threshold"] = float(optimal_threshold)
     all_global_results.append(res_val)
 
-    # =========================================================================
-    # TEST: retraining na krokach 35-49 (fit na 1..t-1 -> predykcja t)
-    # =========================================================================
     print("\n" + "=" * 75)
     print("Batch Retrained LogReg — predykcje na krokach testowych")
     print("=" * 75)
@@ -102,8 +87,6 @@ def main() -> None:
     assert np.array_equal(steps_test_np, test_steps)
     assert np.array_equal(y_test_np, test_y)
 
-    # Kontrola spójności: pierwszy krok testowy (35) przewiduje model trenowany na 1-34,
-    # czyli powinien dać te same prawdopodobieństwa co model z run_lr_batch.py.
     if WINDOW_SIZE is None:
         first_mask = test_steps == test_steps[0]
         frozen_first = batch_frozen_model.predict_proba(X_test.loc[first_mask])[:, 1]
@@ -131,9 +114,7 @@ def main() -> None:
         all_global_results.append(global_res)
         all_per_step_dfs.append(per_step_df)
 
-    # =========================================================================
     # PODSUMOWANIE I ZAPIS
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     df_metrics["best_c"] = best_c
     df_metrics["window"] = window_label

@@ -25,14 +25,11 @@ def find_best_c_parameter(
     pipeline = create_logistic_regression_pipeline(random_seed=random_seed)
     param_grid = {"model__C": [0.001, 0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0]}
 
-    # Ograniczamy widoczność CV wyłącznie do (train_idx, val_opt_idx)
-    cv_for_c = [(fold[0], fold[1]) for fold in cv_splits]
-
     grid_search = GridSearchCV(
         estimator=pipeline,
         param_grid=param_grid,
         scoring="average_precision",
-        cv=cv_for_c,
+        cv=cv_splits,
         n_jobs=-1,
         refit=False,
         verbose=3,

@@ -14,8 +14,9 @@ sys.path.append(str(SRC_DIR))
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
 from data.data_gnn import load_processed_data_graphsage
-from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold,evaluate_frozen_stage
-from models.incremental_graphsage import IncrementalGraphSAGE, build_step_subgraphs
+from evaluation.metrics import evaluate_frozen_stage, evaluate_online_stage, find_best_threshold
+from models.graph_utils import build_step_subgraphs
+from models.incremental_graphsage import IncrementalGraphSAGE
 from training.train_incremental_graphsage import tune_incremental_graphsage
 
 ROOT_DIR = SRC_DIR.parent
@@ -29,7 +30,6 @@ TEST_END_STEP = 49
 DEFAULT_THRESHOLD = 0.5
 RANDOM_SEED = 1
 N_TRIALS = 30
-VARIANT_NAME = "Online"
 
 
 def optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
@@ -40,33 +40,6 @@ def optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
             if isinstance(value, torch.Tensor):
                 state[key] = value.detach().cpu()
     return state_dict
-
-
-def evaluate_online_stage(
-    stage_prefix: str,
-    threshold: float,
-    val_y: np.ndarray,
-    val_proba: np.ndarray,
-    val_label: str,
-    test_y: np.ndarray,
-    test_proba: np.ndarray,
-    test_steps: np.ndarray,
-):
-    """Metryki dla walidacji (globalnie) i testu Online (globalnie + krok po kroku)."""
-    res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
-    res_val["threshold"] = float(threshold)
-
-    res_test, per_step_df = evaluate_batch_stage(
-        stage_name=f"{stage_prefix}_Test_Online",
-        threshold=threshold,
-        y_true=test_y,
-        y_proba=test_proba,
-        steps=test_steps,
-    )
-    # evaluate_batch_stage wpisuje variant="Batch" i stage=pełną nazwę — ujednolicamy
-    per_step_df["stage"] = stage_prefix
-    per_step_df["variant"] = VARIANT_NAME
-    return [res_val, res_test], per_step_df
 
 
 def main() -> None:
@@ -91,9 +64,6 @@ def main() -> None:
         for arch_name in ["2-Layer-Base", "3-Layer-Residual"]:
             exp_tag = f"{arch_name}_{graph_type}"
 
-            # =================================================================
-            # STEP 1: Baseline (domyślne parametry, próg = 0.5)
-            # =================================================================
             print("\n" + "=" * 75)
             print(
                 f"STEP 1: Baseline {exp_tag} "
@@ -119,7 +89,6 @@ def main() -> None:
             )
             base_hp_mask = (base_val_steps >= HP_START_STEP) & (base_val_steps <= HP_END_STEP)
 
-            # Kontynuacja test-then-train na krokach testowych (model po kroku 34)
             base_online_y, base_online_proba, base_online_steps = baseline_model.fit_predict_steps(
                 data, TEST_START_STEP, TEST_END_STEP, step_cache=step_cache
             )
@@ -137,9 +106,6 @@ def main() -> None:
             all_global_results.extend(step1_global)
             all_per_step_dfs.append(step1_per_step)
 
-            # =================================================================
-            # STEP 2: Optymalizacja hiperparametrów (Optuna TPE, Val 17-28, Mean Block PR-AUC)
-            # =================================================================
             print("\n" + "=" * 75)
             print(
                 f"STEP 2: Optuna TPE ({N_TRIALS} prób) dla {exp_tag} na {hp_val_label} "
@@ -165,23 +131,20 @@ def main() -> None:
             trials_df.insert(0, "arch_name", arch_name)
             all_trials_dfs.append(trials_df)
 
-            # FROZEN (pod próg): stan po kroku 28 -> predykcje 29-34 BEZ aktualizacji
             frozen_val_y, frozen_val_proba, _ = best_model.predict_steps_frozen(
                 data, HP_END_STEP + 1, TRAIN_END_STEP, step_cache=step_cache
             )
 
-            # Kontynuacja test-then-train zwycięskiego modelu (stan po kroku 28) na oknie 29-34 -> pod próg
             thresh_y, thresh_proba, _ = best_model.fit_predict_steps(
                 data, HP_END_STEP + 1, TRAIN_END_STEP, step_cache=step_cache
             )
-                        # FROZEN (test): stan po kroku 34 -> predykcje 35-49 BEZ aktualizacji
+
             frozen_test_y, frozen_test_proba, frozen_test_steps = best_model.predict_steps_frozen(
                 data, TEST_START_STEP, TEST_END_STEP, step_cache=step_cache
             )
             assert np.array_equal(frozen_test_y, base_online_y)
             assert np.array_equal(frozen_test_steps, base_online_steps)
 
-            # Test Online: kopia modelu po kroku 34 kontynuuje test-then-train na 35-49
             tuned_online_y, tuned_online_proba, tuned_online_steps = (
                 best_model.copy().fit_predict_steps(
                     data, TEST_START_STEP, TEST_END_STEP, step_cache=step_cache
@@ -204,9 +167,7 @@ def main() -> None:
             all_global_results.extend(step2_global)
             all_per_step_dfs.append(step2_per_step)
 
-            # =================================================================
-            # STEP 3: Optymalizacja progu decyzyjnego (Max F1 na 29-34, test-then-train)
-            # =================================================================
+
             print("\n" + "=" * 75)
             print(
                 f"STEP 3: Optymalizacja progu decyzyjnego ({exp_tag}, "
@@ -233,9 +194,7 @@ def main() -> None:
             all_global_results.extend(step3_global)
             all_per_step_dfs.append(step3_per_step)
 
-                        # =================================================================
-            # STEP 4: Incremental Frozen
-            # =================================================================
+
             frozen_global, frozen_per_step, frozen_threshold, frozen_val_f1 = evaluate_frozen_stage(
                 stage_prefix=f"4_Frozen_{exp_tag}",
                 val_y=frozen_val_y,
@@ -253,7 +212,9 @@ def main() -> None:
             print(f"\n=== WYNIKI KROK PO KROKU — FINALNY MODEL ONLINE ({exp_tag}, KROKI 35-49) ===")
             print(step3_per_step.round(4).to_string(index=False))
 
-            # Wybór najlepszej konfiguracji (architektura + typ grafu) WYŁĄCZNIE po Val 17-28
+            print("\n=== WYNIKI KROK PO KROKU — INCREMENTAL FROZEN (STEP 4, KROKI 35-49) ===")
+            print(frozen_per_step.round(4).to_string(index=False))
+
             current_val_pr_auc = float(trials_df.loc[0, "val_pr_auc"])
             if current_val_pr_auc > best_overall_val_pr_auc:
                 best_overall_val_pr_auc = current_val_pr_auc
@@ -261,7 +222,6 @@ def main() -> None:
                     "arch_name": arch_name,
                     "graph_type": graph_type,
                     "in_channels": in_channels,
-                    # stan po kroku 34 (punkt startowy dla testu Online, bez danych testowych)
                     "model_state_dict": {
                         k: v.detach().cpu() for k, v in best_model.model.state_dict().items()
                     },
@@ -272,9 +232,7 @@ def main() -> None:
                     "val_f1_at_threshold": best_val_f1,
                 }
 
-    # =========================================================================
     # PODSUMOWANIE W TERMINALU I ZAPIS PLIKÓW
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     priority_cols = ["step_name", "threshold"]
     cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]

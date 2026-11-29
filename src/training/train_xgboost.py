@@ -101,7 +101,6 @@ def find_best_xgboost_parameters(
     sampler = TPESampler(seed=random_state)
     study = optuna.create_study(direction="maximize", sampler=sampler)
 
-    # Próba nr 0 = punkt bazowy (gwarantuje wynik nie gorszy niż Baseline)
     study.enqueue_trial(
         {
             "model__n_estimators": 100,

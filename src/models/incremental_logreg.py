@@ -39,7 +39,7 @@ class IncrementalLogReg:
             alpha=alpha,
             learning_rate=learning_rate,
             eta0=eta0,
-            random_state=random_state,
+            random_state=np.random.RandomState(random_state),
             **sgd_kwargs,
         )
 

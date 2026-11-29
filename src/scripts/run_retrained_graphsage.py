@@ -13,15 +13,14 @@ sys.path.append(str(SRC_DIR))
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
-from data.data_gnn import load_processed_data_graphsage
-from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold
-from models.incremental_graphsage import StepCache, build_step_subgraphs, set_seed
-from training.train_graphsage import (
-    build_graphsage_model,
-    extract_range_subgraph,
-    predict_range_steps,
-    train_full_batch_graphsage,
+from models.graph_utils import (
+    build_step_subgraphs, extract_subgraph, predict_range_steps, set_seed, StepCache
 )
+from models.gnn_models import build_graphsage_model
+from data.data_gnn import load_processed_data_graphsage
+from evaluation.metrics import evaluate_batch_stage, find_best_threshold, evaluate_predictions
+from training.train_graphsage import train_full_batch_graphsage, retrain_predict_graph_steps
+
 
 ROOT_DIR = SRC_DIR.parent
 
@@ -31,80 +30,14 @@ TEST_START_STEP = 35
 TEST_END_STEP = 49
 DEFAULT_THRESHOLD = 0.5
 RANDOM_SEED = 1
-WINDOW_SIZE: Optional[int] = None  # None = okno rosnące; np. 10 = okno przesuwne z 10 ostatnich kroków
+WINDOW_SIZE: Optional[int] = None
 VARIANT_NAME = "Retrained"
-
-
-def retrain_predict_graph_steps(
-    data: Data,
-    arch_name: str,
-    in_channels: int,
-    params: Dict[str, Any],
-    stream_start: int,
-    stream_end: int,
-    device: torch.device,
-    step_cache: Optional[StepCache] = None,
-    window_size: Optional[int] = None,
-    random_state: int = 1,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Wsadowy GraphSAGE z ponownym trenowaniem po każdym kroku (batch retraining).
-    Dla każdego kroku t z [stream_start, stream_end]:
-      1. nowy model (ten sam seed i hiperparametry co model wsadowy) trenowany OD ZERA
-         na podgrafie kroków 1..t-1 (albo t-window_size..t-1 przy oknie przesuwnym),
-      2. predykcja dla kroku t (bez aktualizacji wag).
-    Etykiety kroku t trafiają do danych uczących dopiero przy kroku t+1.
-    """
-    y_true: List[int] = []
-    y_proba: List[float] = []
-    eval_steps: List[int] = []
-
-    for current_step in range(stream_start, stream_end + 1):
-        fit_start = 1 if window_size is None else max(1, current_step - window_size)
-        fit_end = current_step - 1
-        train_sub = extract_range_subgraph(data, fit_start, fit_end, device)
-
-        set_seed(random_state)
-        model = build_graphsage_model(
-            arch_name=arch_name,
-            in_channels=in_channels,
-            hidden_channels=params["hidden_channels"],
-            dropout=params["dropout"],
-            aggr=params["aggr"],
-        ).to(device)
-        model = train_full_batch_graphsage(
-            model=model,
-            train_subgraph=train_sub,
-            epochs=params["epochs"],
-            lr=params["lr"],
-            weight_decay=params["weight_decay"],
-        )
-
-        step_y, step_proba, step_ids = predict_range_steps(
-            model, data, current_step, current_step, device, step_cache=step_cache
-        )
-        y_true.extend(step_y.tolist())
-        y_proba.extend(step_proba.tolist())
-        eval_steps.extend(step_ids.tolist())
-
-        print(
-            f"[Retrain] krok {current_step}: fit na krokach {fit_start}-{fit_end} "
-            f"(etykietowane n={int(train_sub[4].sum().item())}), predykcja n={len(step_y)}"
-        )
-
-        del model, train_sub
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    return np.array(y_true), np.array(y_proba), np.array(eval_steps)
 
 
 def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Urządzenie obliczeniowe: {device}")
 
-    # Konfiguracja (architektura, typ grafu, hiperparametry) wybrana w skrypcie wsadowym
-    # WYŁĄCZNIE na podstawie walidacji 17-28 — dokładnie ta sama co w wariancie Batch.
     batch_payload_path = ROOT_DIR / "outputs" / "models" / "best_graphsage_batch_model.pt"
     if not batch_payload_path.exists():
         raise FileNotFoundError(
@@ -125,9 +58,6 @@ def main() -> None:
     all_global_results: List[Dict[str, Any]] = []
     all_per_step_dfs: List[pd.DataFrame] = []
 
-    # =========================================================================
-    # PRÓG: retraining na oknie 29-34 (fit na 1..t-1 -> predykcja t)
-    # =========================================================================
     print("\n" + "=" * 75)
     print(
         f"Batch Retrained GraphSAGE {exp_tag} (okno={window_label}) — "
@@ -154,9 +84,6 @@ def main() -> None:
     res_val["threshold"] = float(optimal_threshold)
     all_global_results.append(res_val)
 
-    # =========================================================================
-    # TEST: retraining na krokach 35-49 (fit na 1..t-1 -> predykcja t)
-    # =========================================================================
     print("\n" + "=" * 75)
     print(f"Batch Retrained GraphSAGE {exp_tag} — predykcje na krokach testowych")
     print("=" * 75)
@@ -167,8 +94,6 @@ def main() -> None:
         step_cache=step_cache, window_size=WINDOW_SIZE, random_state=RANDOM_SEED,
     )
 
-    # Kontrola spójności: krok 35 przewiduje model trenowany na 1-34 tym samym seedem,
-    # czyli powinien dać (prawie) te same prawdopodobieństwa co zapisany model Batch.
     if WINDOW_SIZE is None:
         ref_model = build_graphsage_model(
             arch_name=arch_name,
@@ -209,9 +134,8 @@ def main() -> None:
         all_global_results.append(global_res)
         all_per_step_dfs.append(per_step_df)
 
-    # =========================================================================
+
     # PODSUMOWANIE I ZAPIS
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     df_metrics["arch_name"] = arch_name
     df_metrics["graph_type"] = graph_type

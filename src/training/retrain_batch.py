@@ -58,7 +58,6 @@ def retrain_predict_steps(
             f"a historia kończy na kroku {X_history[time_col].max()}."
         )
 
-    # ignore_index: X_train i X_test mają niezależne RangeIndex (duplikaty etykiet po concat)
     X_all = pd.concat([X_history, X_stream], ignore_index=True)
     y_all = pd.concat([y_history, y_stream], ignore_index=True)
     steps_all = X_all[time_col].to_numpy()

@@ -10,7 +10,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
 
 from data.prepare_and_save_data import load_processed_data
-from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold, evaluate_frozen_stage
+from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold, evaluate_frozen_stage, evaluate_online_stage
 from models.incremental_logreg import IncrementalLogReg
 from training.train_incremental_lr import run_grid_search
 
@@ -20,44 +20,12 @@ HP_START_STEP = 17
 HP_END_STEP = 28
 HP_BLOCK_SIZE = 3
 DEFAULT_THRESHOLD = 0.5
-VARIANT_NAME = "Online"
 
 
-def evaluate_online_stage(
-    stage_prefix: str,
-    threshold: float,
-    val_y: np.ndarray,
-    val_proba: np.ndarray,
-    val_label: str,
-    test_y: np.ndarray,
-    test_proba: np.ndarray,
-    test_steps: np.ndarray,
-):
-    """Metryki dla walidacji (globalnie) i testu Online (globalnie + krok po kroku)."""
-    res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
-    res_val["threshold"] = float(threshold)
-
-    res_test, per_step_df = evaluate_batch_stage(
-        stage_name=f"{stage_prefix}_Test_Online",
-        threshold=threshold,
-        y_true=test_y,
-        y_proba=test_proba,
-        steps=test_steps,
-    )
-    # evaluate_batch_stage wpisuje variant="Batch" i stage=pełną nazwę — ujednolicamy
-    per_step_df["stage"] = stage_prefix
-    per_step_df["variant"] = VARIANT_NAME
-    return [res_val, res_test], per_step_df
 
 
 def main() -> None:
     X_train, y_train, X_test, y_test = load_processed_data()
-
-    # Deterministyczne sortowanie po czasie (spójność kolejności wierszy z wariantem Batch)
-    X_train = X_train.sort_values("time_stamp", kind="mergesort")
-    y_train = y_train.loc[X_train.index]
-    X_test = X_test.sort_values("time_stamp", kind="mergesort")
-    y_test = y_test.loc[X_test.index]
 
     test_y_ref = y_test.to_numpy()
     test_steps_ref = X_test["time_stamp"].to_numpy()
@@ -73,9 +41,6 @@ def main() -> None:
     all_global_results: List[Dict[str, Any]] = []
     all_per_step_dfs: List[pd.DataFrame] = []
 
-    # =========================================================================
-    # STEP 1: Baseline (domyślne parametry, próg = 0.5)
-    # =========================================================================
     print("\n" + "=" * 75)
     print(
         "STEP 1: Baseline Incremental LogReg "
@@ -95,7 +60,6 @@ def main() -> None:
     )
     base_hp_mask = (base_val_steps >= HP_START_STEP) & (base_val_steps <= HP_END_STEP)
 
-    # Kontynuacja test-then-train na krokach testowych (model po kroku 34)
     base_online_y, base_online_proba, base_online_steps = baseline_model.fit_predict_steps(
         X_test, y_test
     )
@@ -116,9 +80,6 @@ def main() -> None:
     all_global_results.extend(step1_global)
     all_per_step_dfs.append(step1_per_step)
 
-    # =========================================================================
-    # STEP 2: Grid Search (Val 17-28, Mean Block PR-AUC)
-    # =========================================================================
     print("\n" + "=" * 75)
     print(
         f"STEP 2: Grid Search (alpha, eta0, learning_rate) na {hp_val_label} "
@@ -134,17 +95,14 @@ def main() -> None:
         hp_end_step=HP_END_STEP,
         block_size=HP_BLOCK_SIZE,
     )
-        # FROZEN (pod próg): stan po kroku 28 -> predykcje 29-34 BEZ aktualizacji
+
     frozen_val_y = y_train_thresh.to_numpy()
     frozen_val_proba = best_model.predict_proba(X_train_thresh)[:, 1]
 
-    # Kontynuacja test-then-train zwycięskiego modelu (stan po kroku 28) na oknie 29-34 -> pod próg
     thresh_y, thresh_proba, _ = best_model.fit_predict_steps(X_train_thresh, y_train_thresh)
 
-        # FROZEN (test): stan po kroku 34 -> predykcje 35-49 BEZ aktualizacji
     frozen_test_proba = best_model.predict_proba(X_test)[:, 1]
 
-    # Test Online: kopia modelu po kroku 34 kontynuuje test-then-train na 35-49
     tuned_online_y, tuned_online_proba, tuned_online_steps = (
         best_model.copy().fit_predict_steps(X_test, y_test)
     )
@@ -165,9 +123,7 @@ def main() -> None:
     all_global_results.extend(step2_global)
     all_per_step_dfs.append(step2_per_step)
 
-    # =========================================================================
-    # STEP 3: Optymalizacja progu decyzyjnego (Max F1 na 29-34, test-then-train)
-    # =========================================================================
+
     print("\n" + "=" * 75)
     print(f"STEP 3: Optymalizacja progu decyzyjnego (Max F1 na {thresh_val_label})")
     print("=" * 75)
@@ -191,9 +147,7 @@ def main() -> None:
     all_global_results.extend(step3_global)
     all_per_step_dfs.append(step3_per_step)
 
-        # =========================================================================
-    # STEP 4: Incremental Frozen (model po kroku 34 bez aktualizacji na teście)
-    # =========================================================================
+
     print("\n" + "=" * 75)
     print(f"STEP 4: Incremental Frozen (próg na {thresh_val_label} bez aktualizacji)")
     print("=" * 75)
@@ -212,9 +166,8 @@ def main() -> None:
     all_global_results.extend(frozen_global)
     all_per_step_dfs.append(frozen_per_step)
 
-    # =========================================================================
+
     # PODSUMOWANIE I ZAPIS
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     priority_cols = ["step_name", "threshold"]
     cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]
@@ -240,7 +193,7 @@ def main() -> None:
 
     joblib.dump(
         {
-            "model": best_model,  # stan po kroku 34 (punkt startowy dla testu Online, bez danych testowych)
+            "model": best_model,
             "threshold": best_threshold,
             "best_params": best_params,
             "val_pr_auc": float(grid_df.loc[0, "val_pr_auc"]),

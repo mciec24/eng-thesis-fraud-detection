@@ -1,58 +1,21 @@
 import copy
-import random
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 import warnings
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch_geometric.data import Data
-from torch_geometric.utils import subgraph
 
-from models.gnn_models import DeepGraphSAGEModel, GraphSAGEModel
-
-StepSubgraph = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-StepCache = Dict[int, StepSubgraph]
-
-
-def set_seed(seed: int = 1) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-
-def build_step_subgraphs(
-    data: Data,
-    device: Optional[torch.device] = None,
-) -> StepCache:
-    """Jednorazowo ekstrahuje podgrafy dla każdego kroku czasowego (cache pod szybki trening i Optunę)."""
-    cache: StepCache = {}
-    steps = sorted(int(s) for s in torch.unique(data.time_stamp).tolist())
-    for step in steps:
-        step_mask = data.time_stamp == step
-        edge_index_step, _ = subgraph(
-            step_mask,
-            data.edge_index,
-            relabel_nodes=True,
-            num_nodes=data.num_nodes,
-        )
-        x_step = data.x[step_mask]
-        y_step = data.y[step_mask]
-        labeled_mask = y_step != 2
-        if device is not None:
-            x_step = x_step.to(device)
-            edge_index_step = edge_index_step.to(device)
-            y_step = y_step.to(device)
-            labeled_mask = labeled_mask.to(device)
-        cache[step] = (x_step, edge_index_step, y_step, labeled_mask)
-    return cache
-
+from models.gnn_models import build_graphsage_model
+from models.graph_utils import (
+    StepCache,
+    get_step_subgraph,
+    predict_range_steps,
+    predict_subgraph,
+    set_seed,
+    train_epochs,
+)
 
 class IncrementalGraphSAGE:
     def __init__(
@@ -95,7 +58,14 @@ class IncrementalGraphSAGE:
         if _reset_seed:
             set_seed(self.random_state)
 
-        self.model = self._build_model().to(self.device)
+        self.model = build_graphsage_model(
+            arch_name=self.arch_name,
+            in_channels=self.in_channels,
+            hidden_channels=self.hidden_channels,
+            out_channels=self.out_channels,
+            dropout=self.dropout,
+            aggr=self.aggr,
+        ).to(self.device)
         self.optimizer = torch.optim.Adam(
             self.model.parameters(), lr=self.lr, weight_decay=self.weight_decay
         )
@@ -103,26 +73,6 @@ class IncrementalGraphSAGE:
 
         self.is_fitted_: bool = False
         self.last_step_: Optional[int] = None
-
-    def _build_model(self) -> nn.Module:
-        if self.arch_name == "2-Layer-Base":
-            return GraphSAGEModel(
-                in_channels=self.in_channels,
-                hidden_channels=self.hidden_channels,
-                out_channels=self.out_channels,
-                dropout=self.dropout,
-                aggr=self.aggr,
-            )
-        if self.arch_name == "3-Layer-Residual":
-            return DeepGraphSAGEModel(
-                in_channels=self.in_channels,
-                hidden_channels=self.hidden_channels,
-                out_channels=self.out_channels,
-                num_layers=3,
-                dropout=self.dropout,
-                aggr=self.aggr,
-            )
-        raise ValueError(f"Nieznana architektura: {self.arch_name}")
 
     def copy(self) -> "IncrementalGraphSAGE":
         """Zwraca niezależną kopię modelu i optymalizatora bez resetowania globalnego RNG."""
@@ -147,43 +97,9 @@ class IncrementalGraphSAGE:
         cloned.last_step_ = self.last_step_
         return cloned
 
-    @staticmethod
-    def _get_step_subgraph(
-        data: Data,
-        step: int,
-        step_cache: Optional[StepCache] = None,
-    ) -> StepSubgraph:
-        if step_cache is not None and step in step_cache:
-            return step_cache[step]
-        step_mask = data.time_stamp == step
-        edge_index_step, _ = subgraph(
-            step_mask,
-            data.edge_index,
-            relabel_nodes=True,
-            num_nodes=data.num_nodes,
-        )
-        x_step = data.x[step_mask]
-        y_step = data.y[step_mask]
-        labeled_mask = y_step != 2
-        return x_step, edge_index_step, y_step, labeled_mask
-
-    def _train_on_step(
-        self,
-        x_step: torch.Tensor,
-        edge_index_step: torch.Tensor,
-        y_step: torch.Tensor,
-        labeled_mask: torch.Tensor,
-        n_epochs: int,
-    ) -> None:
-        if not labeled_mask.any():
-            return
-        self.model.train()
-        for _ in range(n_epochs):
-            self.optimizer.zero_grad()
-            out = self.model(x_step, edge_index_step)
-            loss = self.criterion(out[labeled_mask], y_step[labeled_mask])
-            loss.backward()
-            self.optimizer.step()
+    def _train(self, sub, n_epochs: int, step: int) -> None:
+        set_seed(self.random_state * 1000 + step)
+        train_epochs(self.model, self.optimizer, self.criterion, sub, n_epochs)
 
     def fit_predict_steps(
         self,
@@ -204,14 +120,8 @@ class IncrementalGraphSAGE:
         eval_steps: List[int] = []
 
         for current_step in range(start_step, end_step + 1):
-            torch.manual_seed(self.random_state * 1000 + current_step)
-            x_step, edge_index_step, y_step, labeled_mask = self._get_step_subgraph(
-                data, current_step, step_cache
-            )
-            x_step = x_step.to(self.device)
-            edge_index_step = edge_index_step.to(self.device)
-            y_step = y_step.to(self.device)
-            labeled_mask = labeled_mask.to(self.device)
+            sub = get_step_subgraph(data, current_step, self.device, step_cache)
+            _, _, y_step, labeled_mask = sub
 
             if labeled_mask.any() and torch.unique(y_step[labeled_mask]).numel() < 2:
                 warnings.warn(
@@ -222,27 +132,15 @@ class IncrementalGraphSAGE:
                 )
 
             if not self.is_fitted_:
-                set_seed(self.random_state * 1000 + current_step)
-                self._train_on_step(
-                    x_step, edge_index_step, y_step, labeled_mask, self.init_epochs
-                )
+                self._train(sub, self.init_epochs, current_step)
                 self.is_fitted_ = True
             else:
                 if labeled_mask.any():
-                    self.model.eval()
-                    with torch.no_grad():
-                        out = self.model(x_step, edge_index_step)
-                        probs = F.softmax(out[labeled_mask], dim=1)[:, 1].cpu().numpy()
-                        trues = y_step[labeled_mask].cpu().numpy()
-
+                    trues, probs = predict_subgraph(self.model, sub)
                     y_true.extend(trues.tolist())
                     y_proba.extend(probs.tolist())
                     eval_steps.extend([current_step] * len(trues))
-
-                set_seed(self.random_state * 1000 + current_step)
-                self._train_on_step(
-                    x_step, edge_index_step, y_step, labeled_mask, self.epochs_per_step
-                )
+                self._train(sub, self.epochs_per_step, current_step)
 
             self.last_step_ = current_step
 
@@ -258,31 +156,6 @@ class IncrementalGraphSAGE:
         """Ewaluacja zamrożonego modelu (bez aktualizacji wag) na krokach [start_step, end_step]."""
         if not self.is_fitted_:
             raise RuntimeError("Model nie został jeszcze wytrenowany.")
-
-        self.model.eval()
-        y_true: List[int] = []
-        y_proba: List[float] = []
-        eval_steps: List[int] = []
-
-        with torch.no_grad():
-            for current_step in range(start_step, end_step + 1):
-                x_step, edge_index_step, y_step, labeled_mask = self._get_step_subgraph(
-                    data, current_step, step_cache
-                )
-                if not labeled_mask.any():
-                    continue
-
-                x_step = x_step.to(self.device)
-                edge_index_step = edge_index_step.to(self.device)
-                y_step = y_step.to(self.device)
-                labeled_mask = labeled_mask.to(self.device)
-
-                out = self.model(x_step, edge_index_step)
-                probs = F.softmax(out[labeled_mask], dim=1)[:, 1].cpu().numpy()
-                trues = y_step[labeled_mask].cpu().numpy()
-
-                y_true.extend(trues.tolist())
-                y_proba.extend(probs.tolist())
-                eval_steps.extend([current_step] * len(trues))
-
-        return np.array(y_true), np.array(y_proba), np.array(eval_steps)
+        return predict_range_steps(
+            self.model, data, start_step, end_step, self.device, step_cache=step_cache
+        )

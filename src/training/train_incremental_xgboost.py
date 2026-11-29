@@ -143,7 +143,6 @@ def tune_incremental_xgboost(
     sampler = optuna.samplers.TPESampler(seed=random_state)
     study = optuna.create_study(direction="maximize", sampler=sampler)
 
-    # Próba nr 0 = punkt bazowy (gwarantuje, że strojenie nie wypadnie gorzej od baseline)
     study.enqueue_trial(
         {
             "trees_per_step": 10,

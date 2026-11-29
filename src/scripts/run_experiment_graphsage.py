@@ -10,14 +10,13 @@ SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
-
+from models.graph_utils import (
+    build_step_subgraphs, extract_subgraph, predict_range_steps, set_seed,
+)
+from models.gnn_models import build_graphsage_model
 from data.data_gnn import load_processed_data_graphsage
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold
-from models.incremental_graphsage import build_step_subgraphs, set_seed
 from training.train_graphsage import (
-    build_graphsage_model,
-    extract_range_subgraph,
-    predict_range_steps,
     train_full_batch_graphsage,
     tune_batch_graphsage,
 )
@@ -48,16 +47,12 @@ def main() -> None:
         step_cache = build_step_subgraphs(data, device=device)
         in_channels = int(data.x.shape[1])
 
-        # Podgrafy treningowe: 1-28 (pod próg na 29-34) oraz 1-34 (Baseline i finalny refit)
-        train_sub_1_28 = extract_range_subgraph(data, 1, HP_END_STEP, device)
-        train_sub_1_34 = extract_range_subgraph(data, 1, TRAIN_END_STEP, device)
+        train_sub_1_28 = extract_subgraph(data, 1, HP_END_STEP, device)
+        train_sub_1_34 = extract_subgraph(data, 1, TRAIN_END_STEP, device)
 
         for arch_name in ["2-Layer-Base", "3-Layer-Residual"]:
             exp_tag = f"{arch_name}_{graph_type}"
 
-            # =================================================================
-            # STEP 1: Batch Baseline (domyślne parametry, trening 1-34, próg = 0.5)
-            # =================================================================
             print("\n" + "=" * 75)
             print(
                 f"STEP 1: Batch Baseline {exp_tag} "
@@ -73,6 +68,7 @@ def main() -> None:
                 dropout=0.5,
                 aggr="mean",
             ).to(device)
+
             baseline_model = train_full_batch_graphsage(
                 model=baseline_model,
                 train_subgraph=train_sub_1_34,
@@ -94,9 +90,6 @@ def main() -> None:
             all_global_results.append(res_s1)
             all_per_step_dfs.append(ps_s1)
 
-            # =================================================================
-            # STEP 2: Optymalizacja hiperparametrów (Optuna TPE, 4-fold CV na 1-28, PR-AUC)
-            # =================================================================
             print("\n" + "=" * 75)
             print(
                 f"STEP 2: Optuna TPE ({n_trials} prób) dla Batch {exp_tag} "
@@ -117,7 +110,6 @@ def main() -> None:
             trials_df.insert(0, "arch_name", arch_name)
             all_trials_dfs.append(trials_df)
 
-            # Refit finalnego modelu na pełnych krokach 1-34 przed ewaluacją na 35-49
             set_seed(RANDOM_SEED)
             final_model = build_graphsage_model(
                 arch_name=arch_name,
@@ -134,7 +126,6 @@ def main() -> None:
                 weight_decay=best_params["weight_decay"],
             )
 
-            # Predykcje na 35-49 liczymy RAZ i wykorzystujemy również w Step 3
             _, tuned_test_proba, _ = predict_range_steps(
                 final_model, data, 35, 49, device, step_cache=step_cache
             )
@@ -148,9 +139,6 @@ def main() -> None:
             all_global_results.append(res_s2)
             all_per_step_dfs.append(ps_s2)
 
-            # =================================================================
-            # STEP 3: Optymalizacja progu decyzyjnego (refit 1-28 -> rozłączne Val 29-34, Max F1)
-            # =================================================================
             print("\n" + "=" * 75)
             print(
                 f"STEP 3: Optymalizacja progu decyzyjnego (Batch {exp_tag}, "
@@ -166,6 +154,7 @@ def main() -> None:
                 dropout=best_params["dropout"],
                 aggr=best_params["aggr"],
             ).to(device)
+            
             thresh_model = train_full_batch_graphsage(
                 model=thresh_model,
                 train_subgraph=train_sub_1_28,
@@ -210,9 +199,7 @@ def main() -> None:
                     "val_f1_at_threshold": best_val_f1,
                 }
 
-    # =========================================================================
     # PODSUMOWANIE I ZAPIS DO OSOBNYCH PLIKÓW BATCH
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     priority_cols = ["step_name", "threshold"]
     cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]

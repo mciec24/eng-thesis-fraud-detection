@@ -1,3 +1,4 @@
+
 import torch
 from torch.nn import BatchNorm1d
 import torch.nn.functional as F
@@ -71,3 +72,32 @@ class DeepGraphSAGEModel(torch.nn.Module):
 
         x = self.convs[-1](x, edge_index)
         return x
+
+
+def build_graphsage_model(
+    arch_name: str,
+    in_channels: int,
+    hidden_channels: int = 64,
+    out_channels: int = 2,
+    dropout: float = 0.5,
+    aggr: str = "mean",
+) -> torch.nn.Module:
+    if arch_name == "2-Layer-Base":
+        return GraphSAGEModel(
+            in_channels=in_channels,
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            dropout=dropout,
+            aggr=aggr,
+        )
+    if arch_name == "3-Layer-Residual":
+        return DeepGraphSAGEModel(
+            in_channels=in_channels,
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            num_layers=3,
+            dropout=dropout,
+            aggr=aggr,
+        )
+    raise ValueError(f"Nieznana architektura: {arch_name}")
+   

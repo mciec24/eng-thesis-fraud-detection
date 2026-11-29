@@ -8,8 +8,8 @@ from sklearn.metrics import average_precision_score
 import torch
 from torch_geometric.data import Data
 
-from models.incremental_graphsage import IncrementalGraphSAGE, StepCache
-
+from models.graph_utils import StepCache
+from models.incremental_graphsage import IncrementalGraphSAGE
 
 def tune_incremental_graphsage(
     data: Data,
@@ -149,7 +149,6 @@ def tune_incremental_graphsage(
     sampler = optuna.samplers.TPESampler(seed=random_state)
     study = optuna.create_study(direction="maximize", sampler=sampler)
 
-    # Próba nr 0 = punkt bazowy (gwarantuje, że strojenie nie wypadnie gorzej od baseline)
     study.enqueue_trial(
         {
             "hidden_channels": 64,

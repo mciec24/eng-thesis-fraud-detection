@@ -73,7 +73,7 @@ def get_temporal_cv_splits(
         raise KeyError("Brak kolumny czasu 'time_stamp' w X.")
 
     if val_splits_steps is None:
-        val_splits_steps = [3, 3]
+        val_splits_steps = [3]
 
     test_size_steps = sum(val_splits_steps)
     times = np.sort(X["time_stamp"].unique())

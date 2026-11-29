@@ -24,30 +24,19 @@ RANDOM_SEED = 1
 def main() -> None:
     X_train, y_train, X_test, y_test = load_processed_data()
 
-    # Deterministyczne sortowanie po czasie (spójność kolejności wierszy z wariantem Incremental)
-    X_train = X_train.sort_values("time_stamp", kind="mergesort")
-    y_train = y_train.loc[X_train.index]
-    X_test = X_test.sort_values("time_stamp", kind="mergesort")
-    y_test = y_test.loc[X_test.index]
-
     y_test_np = y_test.to_numpy()
     steps_test_np = X_test["time_stamp"].to_numpy()
     train_end_step = int(X_train["time_stamp"].max())
 
-    # Ścisła separacja czasowa: 1-28 (HPO CV) oraz 29-34 (strojenie progu F1)
     mask_hp = X_train["time_stamp"] <= HP_END_STEP
     X_train_hp, y_train_hp = X_train.loc[mask_hp], y_train.loc[mask_hp]
     X_val_thresh, y_val_thresh = X_train.loc[~mask_hp], y_train.loc[~mask_hp]
 
-    # 4 foldy na krokach 1-28: (1-16->17-19, 1-19->20-22, 1-22->23-25, 1-25->26-28)
     cv_splits = get_temporal_cv_splits(X_train_hp, n_splits=4, val_splits_steps=[3])
 
     all_global_results: List[Dict[str, Any]] = []
     all_per_step_dfs: List[pd.DataFrame] = []
 
-    # =========================================================================
-    # STEP 1: Baseline (domyślne C=1.0, próg = 0.5)
-    # =========================================================================
     print("\n" + "=" * 65)
     print(f"STEP 1: Batch Baseline LogReg (C=1.0, Threshold={DEFAULT_THRESHOLD})")
     print("=" * 65)
@@ -66,9 +55,6 @@ def main() -> None:
     all_global_results.append(res_step1)
     all_per_step_dfs.append(ps_step1)
 
-    # =========================================================================
-    # STEP 2: Optymalizacja C (Temporal CV na krokach 1-28, PR-AUC, próg = 0.5)
-    # =========================================================================
     print("\n" + "=" * 65)
     print(
         f"STEP 2: Batch Tuned LogReg (GridSearchCV C na 1-{HP_END_STEP}, "
@@ -86,11 +72,10 @@ def main() -> None:
         f"{best_val_pr_auc:.4f}): {best_c}"
     )
 
-    # Finalny refit na pełnych krokach 1-34
     best_model = clone(best_model_unfitted)
     best_model.fit(X_train, y_train)
+    assert best_model.named_steps["model"].n_iter_[0] < 2000, "L-BFGS nie zbiegł (model 1-34)"
 
-    # Predykcje na X_test liczymy raz dla best_model i wykorzystujemy też w Step 3
     tuned_proba_np = best_model.predict_proba(X_test)[:, 1]
 
     res_step2, ps_step2 = evaluate_batch_stage(
@@ -103,9 +88,6 @@ def main() -> None:
     all_global_results.append(res_step2)
     all_per_step_dfs.append(ps_step2)
 
-    # =========================================================================
-    # STEP 3: Optymalizacja progu decyzyjnego (refit 1-28 -> predykcje 29-34)
-    # =========================================================================
     print("\n" + "=" * 65)
     print(
         f"STEP 3: Batch Final LogReg "
@@ -115,6 +97,7 @@ def main() -> None:
 
     thresh_model = clone(best_model_unfitted)
     thresh_model.fit(X_train_hp, y_train_hp)
+    assert thresh_model.named_steps["model"].n_iter_[0] < 2000, "L-BFGS nie zbiegł (model 1-28)"
     val_thresh_proba = thresh_model.predict_proba(X_val_thresh)[:, 1]
 
     optimal_threshold, best_val_f1 = find_best_threshold(
@@ -135,9 +118,7 @@ def main() -> None:
     all_global_results.append(res_step3)
     all_per_step_dfs.append(ps_step3)
 
-    # =========================================================================
     # PODSUMOWANIE I ZAPIS DO OSOBNYCH PLIKÓW BATCH
-    # =========================================================================
     df_metrics = pd.DataFrame(all_global_results)
     priority_cols = ["step_name", "threshold"]
     cols = priority_cols + [c for c in df_metrics.columns if c not in priority_cols]
