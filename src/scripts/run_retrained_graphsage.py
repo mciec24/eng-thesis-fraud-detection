@@ -1,12 +1,11 @@
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 import warnings
 
 import numpy as np
 import pandas as pd
 import torch
-from torch_geometric.data import Data
 
 SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
@@ -14,12 +13,12 @@ sys.path.append(str(SRC_DIR))
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
 from models.graph_utils import (
-    build_step_subgraphs, extract_subgraph, predict_range_steps, set_seed, StepCache
+    build_step_subgraphs, predict_range_steps
 )
 from models.gnn_models import build_graphsage_model
 from data.data_gnn import load_processed_data_graphsage
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold, evaluate_predictions
-from training.train_graphsage import train_full_batch_graphsage, retrain_predict_graph_steps
+from training.train_graphsage import retrain_predict_graph_steps
 from sklearn.metrics import average_precision_score
 
 

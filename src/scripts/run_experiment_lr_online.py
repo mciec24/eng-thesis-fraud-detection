@@ -10,7 +10,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(SRC_DIR))
 
 from data.prepare_and_save_data import load_processed_data
-from evaluation.metrics import evaluate_batch_stage, evaluate_predictions, find_best_threshold, evaluate_frozen_stage, evaluate_online_stage
+from evaluation.metrics import find_best_threshold, evaluate_frozen_stage, evaluate_online_stage
 from models.incremental_logreg import IncrementalLogReg
 from training.train_incremental_lr import run_grid_search
 

@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from torch_geometric.data import Data
 
-from models.base_models import get_temporal_cv_splits
+from training.temporal_cv import get_temporal_cv_splits
 from models.gnn_models import build_graphsage_model
 from models.graph_utils import (
     StepCache,

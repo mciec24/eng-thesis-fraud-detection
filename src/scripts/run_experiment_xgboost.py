@@ -11,8 +11,9 @@ sys.path.append(str(SRC_DIR))
 
 from data.prepare_and_save_data import load_processed_data
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold
-from models.base_models import create_xgboost_pipeline, get_temporal_cv_splits
+from models.base_models import create_xgboost_pipeline
 from training.train_xgboost import find_best_xgboost_parameters
+from training.temporal_cv import get_temporal_cv_splits
 
 ROOT_DIR = SRC_DIR.parent
 
