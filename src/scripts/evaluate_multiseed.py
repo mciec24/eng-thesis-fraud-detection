@@ -35,7 +35,7 @@ from data.data_gnn import load_processed_data_graphsage
 from data.prepare_and_save_data import load_processed_data
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold
 from models.base_models import create_logistic_regression_pipeline, create_xgboost_pipeline
-from models.graph_utils import build_step_subgraphs, extract_subgraph, predict_range_steps
+from training.graph_utils import build_step_subgraphs, extract_subgraph, predict_range_steps
 from models.incremental_graphsage import IncrementalGraphSAGE
 from models.incremental_logreg import IncrementalLogReg
 from models.incremental_xgboost import IncrementalXGBoost

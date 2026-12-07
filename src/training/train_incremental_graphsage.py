@@ -11,7 +11,7 @@ from sklearn.metrics import average_precision_score
 import torch
 from torch_geometric.data import Data
 
-from models.graph_utils import StepCache
+from training.graph_utils import StepCache
 from models.incremental_graphsage import IncrementalGraphSAGE
 
 def tune_incremental_graphsage(

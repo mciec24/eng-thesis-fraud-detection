@@ -12,7 +12,7 @@ import torch.nn as nn
 from torch_geometric.data import Data
 
 from models.gnn_models import build_graphsage_model
-from models.graph_utils import (
+from training.graph_utils import (
     StepCache,
     get_step_subgraph,
     predict_range_steps,

@@ -31,7 +31,7 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serializ
 
 from data.data_gnn import load_processed_data_graphsage
 from evaluation.metrics import evaluate_frozen_stage, evaluate_online_stage, find_best_threshold
-from models.graph_utils import build_step_subgraphs
+from training.graph_utils import build_step_subgraphs
 from models.incremental_graphsage import IncrementalGraphSAGE
 from training.train_incremental_graphsage import tune_incremental_graphsage
 

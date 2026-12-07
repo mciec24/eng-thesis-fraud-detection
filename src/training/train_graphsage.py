@@ -16,7 +16,7 @@ from torch_geometric.data import Data
 
 from training.temporal_cv import get_temporal_cv_splits
 from models.gnn_models import build_graphsage_model
-from models.graph_utils import (
+from training.graph_utils import (
     StepCache,
     Subgraph,
     extract_subgraph,

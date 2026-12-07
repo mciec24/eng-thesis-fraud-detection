@@ -24,7 +24,7 @@ sys.path.append(str(SRC_DIR))
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch.serialization")
 
-from models.graph_utils import (
+from training.graph_utils import (
     build_step_subgraphs, predict_range_steps
 )
 from models.gnn_models import build_graphsage_model
