@@ -124,59 +124,6 @@ def evaluate_per_step(
     return pd.DataFrame(rows)
 
 
-def evaluate_stage(
-    stage_prefix: str,
-    threshold: float,
-    val_y: np.ndarray,
-    val_proba: np.ndarray,
-    frozen_y: np.ndarray,
-    frozen_proba: np.ndarray,
-    frozen_steps: np.ndarray,
-    online_y: np.ndarray,
-    online_proba: np.ndarray,
-    online_steps: np.ndarray,
-    val_label: str = "Val",
-    frozen_threshold: Optional[float] = None,
-) -> Tuple[List[Dict[str, Any]], pd.DataFrame]:
-    """
-    Liczy metryki globalne i krok po kroku dla jednego etapu eksperymentu przyrostowego.
-    Jeśli podano frozen_threshold, jest on używany wyłącznie dla gałęzi Test_Frozen;
-    w przeciwnym razie obie gałęzie używają parametru threshold.
-    """
-    resolved_frozen_threshold = (
-        float(frozen_threshold) if frozen_threshold is not None else float(threshold)
-    )
-    resolved_online_threshold = float(threshold)
-
-    res_val = evaluate_predictions(
-        val_y, val_proba, resolved_online_threshold, f"{stage_prefix}_{val_label}"
-    )
-    res_frozen = evaluate_predictions(
-        frozen_y, frozen_proba, resolved_frozen_threshold, f"{stage_prefix}_Test_Frozen"
-    )
-    res_online = evaluate_predictions(
-        online_y, online_proba, resolved_online_threshold, f"{stage_prefix}_Test_Online"
-    )
-
-    res_val["threshold"] = resolved_online_threshold
-    res_frozen["threshold"] = resolved_frozen_threshold
-    res_online["threshold"] = resolved_online_threshold
-
-    df_steps_frozen = evaluate_per_step(
-        frozen_y, frozen_proba, frozen_steps, resolved_frozen_threshold
-    )
-    df_steps_frozen.insert(0, "variant", "Frozen")
-    df_steps_frozen.insert(0, "stage", stage_prefix)
-
-    df_steps_online = evaluate_per_step(
-        online_y, online_proba, online_steps, resolved_online_threshold
-    )
-    df_steps_online.insert(0, "variant", "Online")
-    df_steps_online.insert(0, "stage", stage_prefix)
-
-    stage_per_step = pd.concat([df_steps_frozen, df_steps_online], ignore_index=True)
-    return [res_val, res_frozen, res_online], stage_per_step
-
 
 def evaluate_batch_stage(
     stage_name: str,
@@ -256,7 +203,7 @@ def evaluate_online_stage(
     test_proba: np.ndarray,
     test_steps: np.ndarray,
 ):
-    """Metryki dla walidacji (globalnie) i testu Online (globalnie + krok po kroku)."""
+
     res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
     res_val["threshold"] = float(threshold)
 
@@ -267,7 +214,7 @@ def evaluate_online_stage(
         y_proba=test_proba,
         steps=test_steps,
     )
-    # evaluate_batch_stage wpisuje variant="Batch" i stage=pełną nazwę — ujednolicamy
+
     per_step_df["stage"] = stage_prefix
     per_step_df["variant"] = "Online"
     return [res_val, res_test], per_step_df
@@ -277,7 +224,6 @@ def find_best_threshold(
     y_true: np.ndarray | pd.Series,
     y_proba: np.ndarray | pd.Series,
 ) -> Tuple[float, float]:
-    """Wyznacza próg maksymalizujący F1 na niezależnym zbiorze walidacyjnym (OOF lub okno progu)."""
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
 
