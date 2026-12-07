@@ -22,7 +22,6 @@ from models.graph_utils import (
     train_epochs,
 )
 
-# Konfiguracja bazowa wsadowego GraphSAGE: model bazowy (Step 1) i pierwsza próba Optuny.
 BASELINE_PARAMS: Dict[str, Any] = {
     "hidden_channels": 64,
     "dropout": 0.5,

@@ -31,6 +31,12 @@ DEFAULT_THRESHOLD = 0.5
 RANDOM_SEED = 1
 N_TRIALS = 30
 
+# Konfiguracja zapisywana do dalszych eksperymentów (ta sama w paradygmacie wsadowym i przyrostowym).
+# Strojenie obejmuje wszystkie 4 konfiguracje (do porównania w pracy), ale do pliku .pt trafia
+# zawsze ta wskazana poniżej - zasada prostszego modelu przy braku wyraźnej przewagi bardziej złożonego.
+SELECTED_ARCH = "2-Layer-Base"
+SELECTED_GRAPH_TYPE = "undirected"
+
 
 def optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
     """Kopia stanu optymalizatora z tensorami na CPU (plik .pt wczyta się bez CUDA)."""
@@ -53,8 +59,10 @@ def main() -> None:
     all_per_step_dfs: List[pd.DataFrame] = []
     all_trials_dfs: List[pd.DataFrame] = []
 
-    best_overall_val_pr_auc = -1.0
-    best_overall_payload: Optional[Dict[str, Any]] = None
+    # Najlepsza konfiguracja na walidacji (tylko informacyjnie) i konfiguracja wybrana do zapisu.
+    best_val_pr_auc = -1.0
+    best_val_config: Optional[str] = None
+    selected_payload: Optional[Dict[str, Any]] = None
 
     for graph_type in ["directed", "undirected"]:
         data = load_processed_data_graphsage(graph_type=graph_type)
@@ -216,9 +224,12 @@ def main() -> None:
             print(frozen_per_step.round(4).to_string(index=False))
 
             current_val_pr_auc = float(trials_df.loc[0, "val_pr_auc"])
-            if current_val_pr_auc > best_overall_val_pr_auc:
-                best_overall_val_pr_auc = current_val_pr_auc
-                best_overall_payload = {
+            if current_val_pr_auc > best_val_pr_auc:
+                best_val_pr_auc = current_val_pr_auc
+                best_val_config = exp_tag
+
+            if arch_name == SELECTED_ARCH and graph_type == SELECTED_GRAPH_TYPE:
+                selected_payload = {
                     "arch_name": arch_name,
                     "graph_type": graph_type,
                     "in_channels": in_channels,
@@ -248,14 +259,22 @@ def main() -> None:
     output_models_dir.mkdir(parents=True, exist_ok=True)
     model_path = output_models_dir / "best_graphsage_incremental_model.pt"
 
-    if best_overall_payload is not None:
-        torch.save(best_overall_payload, model_path)
-        print(
-            f"\nNajlepszy model ogółem (wg {hp_val_label} Mean Block PR-AUC = "
-            f"{best_overall_val_pr_auc:.4f}): "
-            f"{best_overall_payload['arch_name']} ({best_overall_payload['graph_type']})"
+    print(
+        f"\nNajlepsza konfiguracja na walidacji (wg {hp_val_label} Mean Block PR-AUC = "
+        f"{best_val_pr_auc:.4f}): {best_val_config}"
+    )
+    if selected_payload is None:
+        raise RuntimeError(
+            f"Nie znaleziono wybranej konfiguracji {SELECTED_ARCH}_{SELECTED_GRAPH_TYPE} - "
+            "sprawdź SELECTED_ARCH i SELECTED_GRAPH_TYPE."
         )
-        print(f"Zapisano model:         {model_path}")
+    torch.save(selected_payload, model_path)
+    print(
+        f"Zapisano konfigurację wybraną do dalszych eksperymentów: "
+        f"{selected_payload['arch_name']} ({selected_payload['graph_type']}), "
+        f"{hp_val_label} Mean Block PR-AUC = {selected_payload['val_pr_auc']:.4f}"
+    )
+    print(f"Zapisano model:         {model_path}")
 
     output_metrics_dir = ROOT_DIR / "outputs" / "metrics"
     output_metrics_dir.mkdir(parents=True, exist_ok=True)

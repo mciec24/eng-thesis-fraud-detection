@@ -43,6 +43,10 @@ MultiRunOutput = Dict[str, RunOutput]
 
 VARIANT_NAMES = {"batch": "Batch", "retrained": "Retrained", "online": "Online", "frozen": "Frozen"}
 
+# Warianty deterministyczne (L-BFGS bez losowości): każde ziarno daje identyczny wynik,
+# dlatego liczone są tylko raz, na pierwszym ziarnie z listy.
+DETERMINISTIC_JOBS = {("LogReg", "Batch"), ("LogReg", "Retrained")}
+
 
 def check_step35(frozen_proba: np.ndarray, online_proba: np.ndarray, steps: np.ndarray,
                  tag: str, atol: float) -> None:
@@ -202,6 +206,15 @@ def load_gnn_context(payload_path: Path, cache: Dict[str, Any]) -> Dict[str, Any
 
 
 # METRYKI
+def pct_in_1std(x: pd.Series) -> float:
+    """Procent przebiegów, których wynik mieści się w przedziale średnia ± 1 odchylenie standardowe."""
+    x = x.dropna()
+    if len(x) < 2 or x.std() == 0:      # jeden przebieg albo model deterministyczny
+        return np.nan
+    m, s = x.mean(), x.std()            # std w pandas = odchylenie z próby (ddof=1)
+    return 100.0 * float(((x >= m - s) & (x <= m + s)).mean())
+
+
 def evaluate_run(
     algorithm: str, variant: str, config: str, seed: int, output: RunOutput, run_time_s: float
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
@@ -254,10 +267,102 @@ def evaluate_run(
     return row, per_step
 
 
+def summarize_and_save(df_runs: pd.DataFrame, df_per_step: pd.DataFrame,
+                       seeds_label: str, suffix: str = "") -> None:
+    """Liczy podsumowanie (średnia, odch., % w ±1 odch.) dla każdego algorytmu i wariantu,
+    wypisuje tabele i zapisuje pliki CSV z końcówką `suffix`."""
+    summary_metrics = [
+        "pr_auc", "roc_auc", "f1", "precision", "recall", "threshold",
+        f"pr_auc_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"pr_auc_{SHIFT_STEP}_{TEST_END_STEP}",
+        f"f1_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"f1_{SHIFT_STEP}_{TEST_END_STEP}",
+        "run_time_s",
+    ]
+    # Dla każdej metryki: średnia, odchylenie standardowe i % przebiegów w przedziale średnia ± 1 odch.
+    grouped = df_runs.groupby(["algorithm", "variant"], sort=False)[summary_metrics].agg(
+        ["mean", "std", pct_in_1std]
+    )
+    grouped.columns = [f"{m}_{stat}" for m, stat in grouped.columns]
+    df_summary = grouped.reset_index()
+
+    # Tabela czytelna: "średnia ± odch. (procent przebiegów w ±1 odch.)";
+    # dla modeli deterministycznych (odch. = 0) tylko średnia.
+    df_pretty = df_summary[["algorithm", "variant"]].copy()
+    for m in summary_metrics:
+        df_pretty[m] = [
+            f"{mean:.4f} ± {std:.4f} ({pct:.0f}%)" if pd.notna(pct) else f"{mean:.4f}"
+            for mean, std, pct in zip(
+                df_summary[f"{m}_mean"], df_summary[f"{m}_std"], df_summary[f"{m}_pct_in_1std"]
+            )
+        ]
+
+    print("\n" + "=" * 120)
+    print(f"PODSUMOWANIE MULTI-SEED (seedy {seeds_label}: ŚREDNIA ± ODCHYLENIE STANDARDOWE "
+          "(% PRZEBIEGÓW W ±1 ODCH.))")
+    print("=" * 120)
+    print(df_pretty.to_string(index=False))
+
+    # Dla każdego algorytmu i każdego wariantu osobno: średnia, odchylenie standardowe
+    # i procent przebiegów mieszczących się w przedziale średnia ± 1 odchylenie.
+    pct_metrics = ["pr_auc", "f1", "precision", "recall"]
+    df_pct = df_summary[["algorithm", "variant"]].copy()
+    for m in pct_metrics:
+        df_pct[f"{m}_mean"] = df_summary[f"{m}_mean"].round(4)
+        df_pct[f"{m}_std"] = df_summary[f"{m}_std"].round(4)
+        df_pct[f"{m}_pct_in_1std"] = df_summary[f"{m}_pct_in_1std"].round(0)
+
+    for m in pct_metrics:
+        print("\n" + "=" * 90)
+        print(f"{m.upper()}: ŚREDNIA, ODCHYLENIE STANDARDOWE I % PRZEBIEGÓW W ±1 ODCH. "
+              "(każdy algorytm i wariant osobno)")
+        print("=" * 90)
+        view = df_pct[["algorithm", "variant", f"{m}_mean", f"{m}_std", f"{m}_pct_in_1std"]].copy()
+        view.columns = ["algorytm", "wariant", "średnia", "odchylenie", "% w ±1 odch."]
+        view["odchylenie"] = view["odchylenie"].map(lambda v: f"{v:.4f}" if pd.notna(v) else "–")
+        view["% w ±1 odch."] = view["% w ±1 odch."].map(
+            lambda v: f"{v:.0f}%" if pd.notna(v) else "deterministyczny"
+        )
+        print(view.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+
+    # Zakres procentów do opisu w pracy (pomija warianty deterministyczne).
+    print()
+    for m in ["pr_auc", "f1"]:
+        pct = df_summary[f"{m}_pct_in_1std"].dropna()
+        if not pct.empty:
+            print(f"{m}: w przedziale ±1 odch. std. mieści się od {pct.min():.0f}% "
+                  f"do {pct.max():.0f}% przebiegów (zależnie od wariantu)")
+
+    METRICS_DIR.mkdir(parents=True, exist_ok=True)
+    sfx = suffix
+    raw_path = METRICS_DIR / f"multiseed_runs{sfx}.csv"
+    per_step_path = METRICS_DIR / f"multiseed_per_step{sfx}.csv"
+    summary_path = METRICS_DIR / f"multiseed_summary{sfx}.csv"
+    pretty_path = METRICS_DIR / f"multiseed_summary_pretty{sfx}.csv"
+    pct_path = METRICS_DIR / f"multiseed_pct_in_1std{sfx}.csv"
+
+    df_runs.to_csv(raw_path, index=False)
+    df_per_step.to_csv(per_step_path, index=False)
+    df_summary.to_csv(summary_path, index=False)
+    df_pretty.to_csv(pretty_path, index=False)
+    df_pct.to_csv(pct_path, index=False)
+
+    print(f"\nZapisano przebiegi:        {raw_path}")
+    print(f"Zapisano krok po kroku:    {per_step_path}")
+    print(f"Zapisano podsumowanie:     {summary_path}")
+    print(f"Zapisano tabelę mean±std:  {pretty_path}")
+    print(f"Zapisano % w ±1 odch.:     {pct_path}")
+
+
+
 # MAIN
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Ewaluacja multi-seed wszystkich modeli.")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[2, 3, 4, 5, 6])
+    # Ziarno 1 użyte do strojenia hiperparametrów, dlatego ewaluacja na ziarnach 2-21.
+    parser.add_argument("--seeds", type=int, nargs="+", default=list(range(2, 22)))
+    parser.add_argument(
+        "--suffix", default="",
+        help="Końcówka nazw plików wynikowych, np. '_gs_online' -> multiseed_runs_gs_online.csv "
+             "(żeby przebieg części algorytmów nie nadpisał pełnych wyników).",
+    )
     parser.add_argument(
         "--algorithms", nargs="+", default=["lr", "xgb", "graphsage"],
         choices=["lr", "xgb", "graphsage"],
@@ -340,7 +445,12 @@ def main() -> None:
     per_step_dfs: List[pd.DataFrame] = []
 
     for algorithm, config, variants, run_fn in jobs:
-        for seed in args.seeds:
+        deterministic = all((algorithm, v) in DETERMINISTIC_JOBS for v in variants)
+        job_seeds = args.seeds[:1] if deterministic else args.seeds
+        if deterministic:
+            print(f"\n[INFO] {algorithm} {'/'.join(variants)} jest deterministyczny - "
+                  f"liczony raz (seed = {job_seeds[0]}).")
+        for seed in job_seeds:
             print("\n" + "=" * 75)
             print(f"{algorithm} | {' + '.join(variants)} | seed = {seed}")
             print("=" * 75)
@@ -362,43 +472,7 @@ def main() -> None:
     df_runs = pd.DataFrame(rows)
     df_per_step = pd.concat(per_step_dfs, ignore_index=True)
 
-    summary_metrics = [
-        "pr_auc", "roc_auc", "f1", "precision", "recall", "threshold",
-        f"pr_auc_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"pr_auc_{SHIFT_STEP}_{TEST_END_STEP}",
-        f"f1_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"f1_{SHIFT_STEP}_{TEST_END_STEP}",
-        "run_time_s",
-    ]
-    grouped = df_runs.groupby(["algorithm", "variant"], sort=False)[summary_metrics].agg(["mean", "std"])
-    grouped.columns = [f"{m}_{stat}" for m, stat in grouped.columns]
-    df_summary = grouped.reset_index()
-
-    df_pretty = df_summary[["algorithm", "variant"]].copy()
-    for m in summary_metrics:
-        df_pretty[m] = [
-            f"{mean:.4f} ± {std:.4f}" if pd.notna(std) else f"{mean:.4f}"
-            for mean, std in zip(df_summary[f"{m}_mean"], df_summary[f"{m}_std"])
-        ]
-
-    print("\n" + "=" * 120)
-    print(f"PODSUMOWANIE MULTI-SEED (seedy {args.seeds}: ŚREDNIA ± ODCHYLENIE STANDARDOWE)")
-    print("=" * 120)
-    print(df_pretty.to_string(index=False))
-
-    METRICS_DIR.mkdir(parents=True, exist_ok=True)
-    raw_path = METRICS_DIR / "multiseed_runs.csv"
-    per_step_path = METRICS_DIR / "multiseed_per_step.csv"
-    summary_path = METRICS_DIR / "multiseed_summary.csv"
-    pretty_path = METRICS_DIR / "multiseed_summary_pretty.csv"
-
-    df_runs.to_csv(raw_path, index=False)
-    df_per_step.to_csv(per_step_path, index=False)
-    df_summary.to_csv(summary_path, index=False)
-    df_pretty.to_csv(pretty_path, index=False)
-
-    print(f"\nZapisano przebiegi:        {raw_path}")
-    print(f"Zapisano krok po kroku:    {per_step_path}")
-    print(f"Zapisano podsumowanie:     {summary_path}")
-    print(f"Zapisano tabelę mean±std:  {pretty_path}")
+    summarize_and_save(df_runs, df_per_step, seeds_label=str(args.seeds), suffix=args.suffix)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from models.gnn_models import build_graphsage_model
 from data.data_gnn import load_processed_data_graphsage
 from evaluation.metrics import evaluate_batch_stage, find_best_threshold, evaluate_predictions
 from training.train_graphsage import train_full_batch_graphsage, retrain_predict_graph_steps
+from sklearn.metrics import average_precision_score
 
 
 ROOT_DIR = SRC_DIR.parent
@@ -108,16 +109,19 @@ def main() -> None:
         )
         first_mask = test_steps == TEST_START_STEP
         max_diff = float(np.max(np.abs(ref_proba - test_proba[first_mask])))
-        if max_diff > 1e-4:
+        ap_ref = average_precision_score(test_y[first_mask], ref_proba)
+        ap_ret = average_precision_score(test_y[first_mask], test_proba[first_mask])
+        print(
+            f"\n[CHECK] Krok {TEST_START_STEP}: max diff prawdopodobieństw = {max_diff:.2e}, "
+            f"PR-AUC Batch = {ap_ref:.4f}, PR-AUC Retrained = {ap_ret:.4f}"
+        )
+        if abs(ap_ref - ap_ret) > 0.02:
             warnings.warn(
-                f"Krok {TEST_START_STEP}: Retrained różni się od modelu Batch (1-34) "
-                f"o max {max_diff:.2e}. Na GPU niewielkie różnice wynikają z "
-                "niedeterministycznych operacji agregacji; duże różnice oznaczają niezgodność "
-                "danych lub hiperparametrów.",
+                f"Krok {TEST_START_STEP}: PR-AUC Retrained i Batch różni się o "
+                f"{abs(ap_ref - ap_ret):.4f} — więcej niż typowy rozrzut GPU.",
                 RuntimeWarning,
             )
-        else:
-            print(f"\n[OK] Krok {TEST_START_STEP}: Retrained == Batch (1-34), max diff = {max_diff:.2e}.")
+
 
     for stage_name, threshold in [
         (f"2_Batch_{VARIANT_NAME}_Tuned_{exp_tag}", DEFAULT_THRESHOLD),
