@@ -1,7 +1,10 @@
 """
-Wspólne operacje na grafie dla GraphSAGE wsadowego i przyrostowego:
-ziarno losowości, wycinanie podgrafów, pętla treningowa i predykcja.
-Plik: src/models/graph_utils.py
+Operacje na grafie wspólne dla wszystkich wariantów GraphSAGE.
+
+Moduł zawiera ustawianie ziarna losowości, wycinanie podgrafów obejmujących wybrane
+kroki czasowe, pełnowsadową pętlę uczenia oraz wyznaczanie predykcji. Podgraf
+reprezentowany jest jako krotka (x, edge_index, y, labeled_mask), gdzie labeled_mask
+wskazuje wierzchołki o znanej etykiecie.
 """
 import random
 from typing import Dict, List, Optional, Tuple
@@ -20,6 +23,16 @@ UNKNOWN_LABEL = 2
 
 
 def set_seed(seed: int = 1) -> None:
+    """
+    Ustawia ziarno losowości bibliotek random, NumPy i PyTorch.
+
+    Przy dostępnej karcie graficznej ustawia również ziarno CUDA i wymusza
+    deterministyczne algorytmy cuDNN. Nie gwarantuje to pełnej powtarzalności na karcie
+    graficznej, ponieważ część operacji agregacji wykonywana jest tam niedeterministycznie.
+
+    Args:
+        seed: wartość ziarna.
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -37,9 +50,22 @@ def extract_subgraph(
     device: Optional[torch.device] = None,
 ) -> Subgraph:
     """
-    Wyodrębnia podgraf z kroków [start_step, end_step].
-    Węzły nieetykietowane (y == 2) pozostają w grafie do propagacji wiadomości,
-    a labeled_mask wyklucza je z funkcji straty i ewaluacji.
+    Wycina podgraf obejmujący kroki czasowe od start_step do end_step włącznie.
+
+    Zachowywane są wszystkie wierzchołki z tych kroków i krawędzie między nimi,
+    a wierzchołki otrzymują nowe, kolejne indeksy. Wierzchołki o nieznanej etykiecie
+    (y == 2) pozostają w podgrafie i przekazują informację sąsiadom, ale maska
+    labeled_mask wyklucza je z funkcji straty i z oceny.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        start_step: pierwszy krok czasowy podgrafu.
+        end_step: ostatni krok czasowy podgrafu.
+        device: urządzenie, na które przenoszony jest podgraf; None pozostawia go
+            na bieżącym urządzeniu.
+
+    Returns:
+        Krotka (x, edge_index, y, labeled_mask).
     """
     mask = (data.time_stamp >= start_step) & (data.time_stamp <= end_step)
     edge_index, _ = subgraph(
@@ -56,7 +82,20 @@ def extract_subgraph(
 
 
 def build_step_subgraphs(data: Data, device: Optional[torch.device] = None) -> StepCache:
-    """Jednorazowo ekstrahuje podgrafy dla każdego kroku czasowego (cache pod trening i Optunę)."""
+    """
+    Wycina z góry podgrafy wszystkich kroków czasowych.
+
+    Podgrafy pojedynczych kroków wykorzystywane są wielokrotnie - w uczeniu przyrostowym,
+    przy predykcji oraz w kolejnych próbach strojenia - dlatego wycinane są jednorazowo
+    i przechowywane w słowniku.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        device: urządzenie, na które przenoszone są podgrafy.
+
+    Returns:
+        Słownik przyporządkowujący numerowi kroku czasowego jego podgraf.
+    """
     steps = sorted(int(s) for s in torch.unique(data.time_stamp).tolist())
     return {step: extract_subgraph(data, step, step, device) for step in steps}
 
@@ -67,7 +106,21 @@ def get_step_subgraph(
     device: torch.device,
     step_cache: Optional[StepCache] = None,
 ) -> Subgraph:
-    """Podgraf jednego kroku: z cache, jeśli jest, w przeciwnym razie wycinany na bieżąco."""
+    """
+    Zwraca podgraf jednego kroku czasowego.
+
+    Podgraf pobierany jest ze słownika step_cache, jeśli jest tam dostępny,
+    a w przeciwnym razie wycinany z pełnego grafu.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        step: numer kroku czasowego.
+        device: urządzenie, na które przenoszony jest podgraf.
+        step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+
+    Returns:
+        Krotka (x, edge_index, y, labeled_mask).
+    """
     if step_cache is not None and step in step_cache:
         sub = step_cache[step]
     else:
@@ -83,7 +136,20 @@ def train_epochs(
     sub: Subgraph,
     n_epochs: int,
 ) -> None:
-    """Pełnowsadowy trening na podgrafie; strata liczona tylko na węzłach z etykietą."""
+    """
+    Uczy model przez zadaną liczbę epok na jednym podgrafie.
+
+    W każdej epoce model przetwarza cały podgraf naraz (uczenie pełnowsadowe), a funkcja
+    straty liczona jest wyłącznie dla wierzchołków o znanej etykiecie. Jeśli podgraf nie
+    zawiera takich wierzchołków, model nie jest aktualizowany.
+
+    Args:
+        model: uczona sieć.
+        optimizer: optymalizator parametrów modelu.
+        criterion: funkcja straty.
+        sub: podgraf w postaci krotki (x, edge_index, y, labeled_mask).
+        n_epochs: liczba epok.
+    """
     x, edge_index, y, labeled_mask = sub
     if not labeled_mask.any():
         return
@@ -98,7 +164,20 @@ def train_epochs(
 
 @torch.no_grad()
 def predict_subgraph(model: nn.Module, sub: Subgraph) -> Tuple[np.ndarray, np.ndarray]:
-    """Zwraca (etykiety, P(klasa nielegalna)) dla węzłów z etykietą; bez aktualizacji wag."""
+    """
+    Wyznacza prawdopodobieństwa klasy nielegalnej dla wierzchołków o znanej etykiecie.
+
+    Model przełączany jest w tryb oceny (bez dropoutu, z zapamiętanymi statystykami
+    normalizacji wsadowej), więc predykcja nie zmienia stanu modelu. Obliczenia
+    wykonywane są bez wyznaczania gradientów.
+
+    Args:
+        model: wytrenowana sieć.
+        sub: podgraf w postaci krotki (x, edge_index, y, labeled_mask).
+
+    Returns:
+        Krotka (etykiety, prawdopodobieństwa klasy nielegalnej).
+    """
     x, edge_index, y, labeled_mask = sub
     model.eval()
     out = model(x, edge_index)
@@ -115,7 +194,23 @@ def predict_range_steps(
     device: torch.device,
     step_cache: Optional[StepCache] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Predykcje krok po kroku w [start_step, end_step] bez aktualizacji wag."""
+    """
+    Wyznacza predykcje modelu krok po kroku, bez aktualizacji wag.
+
+    Każdy krok czasowy przewidywany jest na podstawie jego własnego podgrafu. Kroki bez
+    wierzchołków o znanej etykiecie są pomijane.
+
+    Args:
+        model: wytrenowana sieć.
+        data: pełny graf zbioru Elliptic.
+        start_step: pierwszy przewidywany krok czasowy.
+        end_step: ostatni przewidywany krok czasowy.
+        device: urządzenie, na którym wykonywane są obliczenia.
+        step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+
+    Returns:
+        Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe predykcji).
+    """
     y_true: List[int] = []
     y_proba: List[float] = []
     eval_steps: List[int] = []

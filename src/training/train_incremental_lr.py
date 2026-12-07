@@ -1,6 +1,9 @@
+"""
+Strojenie hiperparametrów przyrostowej regresji logistycznej w ocenie sekwencyjnej.
+"""
+
 from typing import Any, Dict, List, Optional, Tuple
 import warnings
-
 import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score
@@ -17,13 +20,39 @@ def run_grid_search(
     block_size: int = 3,
 ) -> Tuple[IncrementalLogReg, Dict[str, Any], np.ndarray, np.ndarray, pd.DataFrame]:
     """
-    Przeszukuje siatkę hiperparametrów (alpha, eta0, learning_rate)
-    w schemacie prequential z funkcją celu w 100% symetryczną z Batch Temporal CV:
-    - krok 1: init,
-    - kroki 2..(hp_start_step - 1): burn-in (pomijane w metryce),
-    - kroki hp_start_step..hp_end_step: średnia makro PR-AUC po blokach długości block_size
-      (domyślnie 4 bloki: 17-19, 20-22, 23-25, 26-28).
-    Kroki > hp_end_step (29-34) pozostają nietknięte pod dobór progu decyzyjnego.
+    Dobiera hiperparametry przyrostowej regresji logistycznej przeszukiwaniem siatki.
+
+    Siatka obejmuje 126 konfiguracji: dla każdej liczby epok na krok (1, 3 lub 5)
+    36 kombinacji alpha i eta0 ze stałym krokiem uczenia oraz 6 wartości alpha
+    z harmonogramem "optimal". Każda konfiguracja przechodzi kroki od 1 do hp_end_step
+    w schemacie test-then-train. Pierwszy krok służy do inicjalizacji, predykcje
+    z kroków od 2 do hp_start_step - 1 stanowią okres rozgrzewki i są pomijane, a
+    predykcje z kroków od hp_start_step do hp_end_step oceniane są w blokach długości
+    block_size. Kryterium jest średnie PR-AUC z bloków (domyślnie 17-19, 20-22, 23-25
+    i 26-28), czyli te same bloki co w czasowej walidacji krzyżowej modeli wsadowych.
+    Konfiguracje, dla których wystąpiła rozbieżność numeryczna (przepełnienie, wartości
+    NaN lub nieskończone), oznaczane są jako DIVERGED i pomijane. Kroki po hp_end_step
+    nie są wykorzystywane i pozostają do doboru progu.
+
+    Args:
+        X_train: cechy kroków uczących wraz z kolumną time_stamp.
+        y_train: etykiety o tym samym indeksie co X_train.
+        random_state: ziarno generatora liczb losowych modeli.
+        hp_start_step: pierwszy krok oceniany przy strojeniu.
+        hp_end_step: ostatni krok oceniany przy strojeniu.
+        block_size: długość bloku walidacyjnego w krokach.
+
+    Returns:
+        Krotka (najlepszy model w stanie po kroku hp_end_step, jego hiperparametry,
+        etykiety i prawdopodobieństwa z kroków od hp_start_step do hp_end_step,
+        ramka danych z wynikami wszystkich konfiguracji posortowana malejąco według
+        walidacyjnego PR-AUC).
+
+    Raises:
+        ValueError: gdy indeksy X_train i y_train się różnią, block_size nie jest
+            dodatnie, liczba ocenianych kroków nie jest jego wielokrotnością albo
+            uczenie zgłosiło błąd niezwiązany z rozbieżnością numeryczną.
+        RuntimeError: gdy żadna konfiguracja nie zakończyła się poprawnie.
     """
     if not X_train.index.equals(y_train.index):
         raise ValueError("X_train i y_train muszą mieć identyczne indeksy.")

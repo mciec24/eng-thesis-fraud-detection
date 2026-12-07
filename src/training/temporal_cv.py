@@ -1,5 +1,9 @@
-from typing import List, Optional, Tuple
+"""
+Podziały czasowej walidacji krzyżowej z rosnącym oknem uczącym,
+wykorzystywane przy strojeniu modeli wsadowych.
+"""
 
+from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
@@ -10,7 +14,31 @@ def get_temporal_cv_splits(
     n_splits: int = 4,
     val_splits_steps: Optional[List[int]] = None,
 ) -> List[Tuple[np.ndarray, ...]]:
-    """Dzieli zbiór chronologicznie na (train_idx, val1_idx, val2_idx, ...)."""
+    """
+    Dzieli dane na podziały czasowej walidacji krzyżowej według kroków czasowych.
+
+    Podział wykonywany jest na unikalnych krokach czasowych, a nie na pojedynczych
+    transakcjach, dzięki czemu transakcje z jednego kroku nigdy nie trafiają
+    jednocześnie do części uczącej i walidacyjnej. Każdy podział składa się z bloku
+    walidacyjnego o długości sum(val_splits_steps) kroków i wszystkich kroków go
+    poprzedzających jako części uczącej (okno rosnące). Dla kroków 1-28 i ustawień
+    domyślnych powstają podziały 1-16 -> 17-19, 1-19 -> 20-22, 1-22 -> 23-25
+    oraz 1-25 -> 26-28.
+
+    Args:
+        X: ramka danych z kolumną time_stamp.
+        n_splits: liczba podziałów.
+        val_splits_steps: długości (w krokach) kolejnych części bloku walidacyjnego;
+            None oznacza jedną część o długości 3 kroków.
+
+    Returns:
+        Lista krotek (indeksy uczące, indeksy walidacyjne części 1, ...), po jednej
+        na podział. Indeksy są pozycyjne, tzn. odnoszą się do kolejnych wierszy X.
+
+    Raises:
+        KeyError: gdy w X brakuje kolumny time_stamp.
+        ValueError: gdy któraś z części podziału jest pusta.
+    """
     if "time_stamp" not in X.columns:
         raise KeyError("Brak kolumny czasu 'time_stamp' w X.")
 

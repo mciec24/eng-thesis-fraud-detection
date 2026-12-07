@@ -1,3 +1,19 @@
+"""
+Eksperyment dla wsadowego XGBoosta (wariant wsadowy statyczny).
+
+Skrypt kolejno:
+    1. ocenia model bazowy z ustalonymi z góry hiperparametrami, uczony na krokach
+       1-34, przy progu 0,5,
+    2. stroi hiperparametry biblioteką Optuna w czasowej walidacji krzyżowej na
+       krokach 1-28 (kryterium PR-AUC) i ocenia model ze strojonymi
+       hiperparametrami, uczony na krokach 1-34, przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 na podstawie modelu
+       uczonego na krokach 1-28 i ocenia model finalny z tym progiem.
+Model finalny wraz z progiem i hiperparametrami zapisywany jest do pliku
+outputs/models/best_xgb_batch_model.pkl, a wyniki wszystkich etapów i prób
+strojenia - do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List
@@ -23,6 +39,14 @@ RANDOM_SEED = 1
 
 
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę wsadowego XGBoosta.
+
+    Model finalny i model do wyznaczania progu tworzone są jako klony tego samego
+    niewytrenowanego potoku ze strojonymi hiperparametrami. Próg wyznaczany jest na
+    modelu w stanie wcześniejszym (uczonym na krokach 1-28) niż model oceniany na
+    zbiorze testowym (uczony na krokach 1-34).
+    """
     X_train, y_train, X_test, y_test = load_processed_data()
 
     y_test_np = y_test.to_numpy()

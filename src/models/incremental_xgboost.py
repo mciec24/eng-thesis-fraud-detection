@@ -1,3 +1,8 @@
+"""
+Przyrostowy XGBoost uczony w schemacie test-then-train
+oraz jego wariant zamrożony.
+"""
+
 from typing import Any, Dict, List, Optional, Tuple
 import warnings
 
@@ -7,6 +12,37 @@ import xgboost as xgb
 
 
 class IncrementalXGBoost:
+    """
+    Przyrostowy XGBoost oparty na natywnym interfejsie biblioteki (xgb.train, Booster).
+
+    Pierwszy przetwarzany krok czasowy służy wyłącznie do inicjalizacji: budowany jest
+    początkowy zespół init_trees drzew, bez predykcji. W każdym kolejnym kroku bieżący
+    zespół najpierw wyznacza predykcje, a następnie dokładane jest do niego
+    trees_per_step nowych drzew, uczonych wyłącznie na danych tego kroku. Gradienty
+    liczone są względem predykcji całego dotychczasowego zespołu, więc nowe drzewa
+    korygują jego błędy, a wcześniejsze drzewa pozostają niezmienione. Zespół rośnie
+    liniowo z liczbą przetworzonych kroków.
+
+    Args:
+        trees_per_step: liczba drzew dokładanych w każdym kroku po inicjalizacji.
+        init_trees: liczba drzew budowanych w pierwszym kroku; None oznacza wartość
+            równą trees_per_step.
+        max_depth: maksymalna głębokość drzewa.
+        learning_rate: współczynnik uczenia (wkład pojedynczego drzewa).
+        subsample: odsetek obserwacji losowanych do budowy drzewa.
+        colsample_bytree: odsetek cech losowanych do budowy drzewa.
+        reg_lambda: współczynnik regularyzacji L2 wag w liściach.
+        min_child_weight: minimalna suma hesjanów w węźle potomnym.
+        random_state: ziarno losowości; ziarno uczenia w kroku t wynosi
+            random_state * 1000 + t.
+        time_col: nazwa kolumny z numerem kroku czasowego; nie jest cechą modelu.
+        drop_cols: pozostałe kolumny niebędące cechami modelu.
+        **xgb_kwargs: dodatkowe parametry przekazywane do xgb.train.
+
+    Raises:
+        ValueError: gdy trees_per_step lub init_trees nie są dodatnie albo gdy
+            w xgb_kwargs podano funkcję celu inną niż "binary:logistic".
+    """
     def __init__(
         self,
         trees_per_step: int = 10,
@@ -53,6 +89,16 @@ class IncrementalXGBoost:
         self.last_step_: Optional[int] = None
 
     def _get_xgb_params(self) -> Dict[str, Any]:
+        """
+        Zwraca słownik parametrów dla xgb.train.
+
+        Zawiera logistyczną funkcję celu, histogramową metodę budowy drzew i uczenie
+        w jednym wątku, zgodnie z wsadowym XGBoostem. Parametry z xgb_kwargs nadpisują
+        wartości domyślne.
+
+        Returns:
+            Słownik parametrów XGBoosta (bez ziarna, ustawianego osobno w każdym kroku).
+        """
         params: Dict[str, Any] = {
             "objective": "binary:logistic",
             "tree_method": "hist",
@@ -68,7 +114,11 @@ class IncrementalXGBoost:
         return params
 
     def copy(self) -> "IncrementalXGBoost":
-        """Zwraca niezależną kopię modelu wraz z bezpieczną kopią obiektu Booster."""
+        """
+        Zwraca niezależną kopię modelu wraz z zespołem drzew, listą cech i numerem
+        ostatniego kroku. Obiekt Booster jest kopiowany, więc dalsze uczenie kopii
+        nie zmienia oryginału.
+        """
         cloned = IncrementalXGBoost(
             trees_per_step=self.trees_per_step,
             init_trees=self.init_trees,
@@ -92,6 +142,17 @@ class IncrementalXGBoost:
         return cloned
 
     def _validate_inputs(self, X: pd.DataFrame, y: pd.Series) -> None:
+        """
+        Sprawdza zgodność indeksów X i y oraz obecność kolumny kroku czasowego.
+
+        Args:
+            X: ramka danych z cechami i kolumną kroku czasowego.
+            y: etykiety (1 - nielegalna, 0 - legalna).
+
+        Raises:
+            ValueError: gdy indeksy X i y się różnią.
+            KeyError: gdy w X brakuje kolumny time_col.
+        """
         if not X.index.equals(y.index):
             raise ValueError("X i y muszą mieć identyczne indeksy.")
         if self.time_col not in X.columns:
@@ -103,9 +164,28 @@ class IncrementalXGBoost:
         y: pd.Series,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Przechodzi chronologicznie po krokach czasowych w schemacie test-then-train:
-        - Krok 1 (inicjalizacja): buduje init_trees drzew (bez predykcji).
-        - Kolejne kroki: najpierw predykcja stanem z t-1, potem dołożenie trees_per_step drzew.
+        Przetwarza kroki czasowe zawarte w X w schemacie test-then-train.
+
+        Kroki przetwarzane są w kolejności rosnącej. Przed uczeniem w każdym kroku
+        ustawiane jest ziarno random_state * 1000 + t, dzięki czemu przy podpróbkowaniu
+        kolejne kroki nie losują tych samych podzbiorów obserwacji i cech. Lista cech
+        ustalana jest przy pierwszym wywołaniu. Metodę można wywoływać wielokrotnie dla
+        kolejnych przedziałów kroków; kontynuacja zaczyna się od stanu po ostatnim
+        przetworzonym kroku.
+
+        Args:
+            X: ramka danych z cechami i kolumną kroku czasowego.
+            y: etykiety (1 - nielegalna, 0 - legalna) o tym samym indeksie co X.
+
+        Returns:
+            Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+            predykcji) dla wszystkich przewidzianych kroków; dla pustego X
+            puste tablice.
+
+        Raises:
+            ValueError: gdy indeksy X i y się różnią lub gdy najwcześniejszy krok w X
+                nie jest późniejszy od ostatniego przetworzonego kroku.
+            KeyError: gdy w X brakuje kolumny time_col.
         """
         self._validate_inputs(X, y)
 
@@ -175,7 +255,23 @@ class IncrementalXGBoost:
         return np.array(y_true), np.array(y_proba), np.array(eval_steps)
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        """Predykcja prawdopodobieństw zamrożonym zespołem drzew (API zgodne ze sklearn)."""
+        """
+        Wyznacza prawdopodobieństwa klas bez dokładania nowych drzew.
+
+        Służy do oceny wariantu zamrożonego: predykcje wyznacza bieżący zespół drzew,
+        a stan modelu się nie zmienia. Format wyniku jest zgodny z metodą predict_proba
+        biblioteki scikit-learn.
+
+        Args:
+            X: ramka danych zawierająca co najmniej kolumny cech użyte podczas uczenia.
+
+        Returns:
+            Tablica o wymiarach (liczba obserwacji, 2) z prawdopodobieństwami klasy
+            legalnej i nielegalnej.
+
+        Raises:
+            RuntimeError: gdy model nie został jeszcze wytrenowany.
+        """
         if not self.is_fitted_ or self.booster_ is None or self.feature_cols_ is None:
             raise RuntimeError("Model nie został jeszcze wytrenowany.")
 

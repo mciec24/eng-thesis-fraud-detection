@@ -1,3 +1,19 @@
+"""
+Eksperyment dla przyrostowego XGBoosta
+(warianty z aktualizacją i zamrożony).
+
+Skrypt kolejno:
+    1. ocenia model bazowy z ustalonymi z góry hiperparametrami przy progu 0,5,
+    2. stroi hiperparametry biblioteką Optuna w ocenie sekwencyjnej na krokach 17-28
+       (średnie PR-AUC z bloków trzykrokowych) i ocenia model ze strojonymi
+       hiperparametrami przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 i ocenia model finalny,
+    4. ocenia wariant zamrożony z osobno wyznaczonym progiem.
+Model w stanie po kroku 34 wraz z progiem, hiperparametrami i liczbą drzew zapisywany
+jest do pliku outputs/models/best_xgb_incremental_model.pkl, a wyniki wszystkich
+etapów i prób strojenia - do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List
@@ -24,6 +40,15 @@ N_TRIALS = 50
 VARIANT_NAME = "Online"
 
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę przyrostowego XGBoosta.
+
+    Wariant z aktualizacją oceniany jest w schemacie test-then-train na kopii modelu
+    w stanie po kroku 34, dzięki czemu z tego samego stanu można wyznaczyć predykcje
+    wariantu zamrożonego. Próg wariantu zamrożonego wyznaczany jest na predykcjach
+    modelu w stanie po kroku 28 dla kroków 29-34, wykonanych bez dokładania drzew.
+    Dodatkowo wypisywana jest liczba drzew w zespole po kroku 34 i po kroku 49.
+    """
     X_train, y_train, X_test, y_test = load_processed_data()
     test_y_ref = y_test.to_numpy()
     test_steps_ref = X_test["time_stamp"].to_numpy()

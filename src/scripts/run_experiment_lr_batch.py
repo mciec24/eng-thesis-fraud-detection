@@ -1,3 +1,18 @@
+"""
+Eksperyment dla wsadowej regresji logistycznej (wariant wsadowy statyczny).
+
+Skrypt kolejno:
+    1. ocenia model bazowy (C = 1) uczony na krokach 1-34 przy progu 0,5,
+    2. dobiera parametr C przeszukiwaniem siatki w czasowej walidacji krzyżowej na
+       krokach 1-28 (kryterium PR-AUC) i ocenia model ze strojonym C, uczony na
+       krokach 1-34, przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 na podstawie modelu
+       uczonego na krokach 1-28 i ocenia model finalny z tym progiem.
+Model finalny wraz z progiem i wybraną wartością C zapisywany jest do pliku
+outputs/models/best_lr_batch_model.pkl, a wyniki wszystkich etapów i przeszukiwania
+siatki - do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List
@@ -23,6 +38,15 @@ RANDOM_SEED = 1
 
 
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę wsadowej regresji logistycznej.
+
+    Po każdym treningu sprawdzane jest, czy algorytm L-BFGS osiągnął zbieżność przed
+    limitem 2000 iteracji, ponieważ przy dużych wartościach C (słaba regularyzacja)
+    zbieżność nie jest gwarantowana. Próg wyznaczany jest na modelu w stanie
+    wcześniejszym (uczonym na krokach 1-28) niż model oceniany na zbiorze testowym
+    (uczony na krokach 1-34).
+    """
     X_train, y_train, X_test, y_test = load_processed_data()
 
     y_test_np = y_test.to_numpy()

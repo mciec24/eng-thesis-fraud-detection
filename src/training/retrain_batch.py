@@ -1,5 +1,9 @@
-from typing import Callable, Optional, Tuple, Union
+"""
+Wariant wsadowy z ponownym trenowaniem przed każdym krokiem czasowym,
+wspólny dla modeli tablicowych (regresji logistycznej i XGBoosta).
+"""
 
+from typing import Callable, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, clone
@@ -20,25 +24,38 @@ def retrain_predict_steps(
     verbose: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Wariant wsadowy z ponownym trenowaniem po każdym kroku (batch retraining).
+    Wyznacza predykcje kroków modelami trenowanymi od początku przed każdym krokiem.
 
-    Dla każdego kroku t ze strumienia (X_stream) w kolejności chronologicznej:
-      1. nowy, niewytrenowany model jest trenowany OD ZERA na wszystkich krokach < t
-         (historia + wcześniejsze kroki strumienia),
-      2. model przewiduje krok t,
-      3. dopiero potem etykiety kroku t trafiają do historii.
-    Model ma więc dokładnie tę samą informację co wariant Online (test-then-train),
-    różni się wyłącznie paradygmatem uczenia.
+    Dla każdego kroku t z X_stream, w kolejności rosnącej, nowy model uczony jest od
+    początku na wszystkich wcześniejszych krokach (historii i już przetworzonych krokach
+    strumienia), a następnie wyznacza predykcje dla kroku t. Etykiety kroku t trafiają
+    do danych uczących dopiero przed kolejnym krokiem. Model ma więc dostęp do tych
+    samych etykiet co wariant przyrostowy z aktualizacją (test-then-train) i różni się
+    od niego wyłącznie paradygmatem uczenia.
 
-    Parametry:
-      estimator   - niewytrenowany estymator sklearn (klonowany przed każdym fitem) albo
-                    fabryka f(X_fit, y_fit) -> estymator, np. dla XGBoost, gdzie
-                    scale_pos_weight trzeba przeliczyć na danych z danego okna.
-      window_size - None = okno rosnące (expanding window, wszystkie kroki < t);
-                    k = okno przesuwne (tylko kroki t-k .. t-1).
+    Args:
+        estimator: niewytrenowany estymator scikit-learn, klonowany przed każdym
+            uczeniem, albo funkcja f(X_fit, y_fit) zwracająca estymator, gdy jego
+            ustawienia mają zależeć od danych uczących.
+        X_history: cechy kroków poprzedzających strumień.
+        y_history: etykiety kroków poprzedzających strumień.
+        X_stream: cechy kroków, dla których wyznaczane są predykcje.
+        y_stream: etykiety kroków, dla których wyznaczane są predykcje.
+        time_col: nazwa kolumny z numerem kroku czasowego.
+        window_size: None oznacza okno rosnące (wszystkie kroki przed t); liczba k -
+            okno przesuwne obejmujące kroki od t-k do t-1.
+        verbose: czy wypisywać zakres kroków uczących dla każdego kroku.
 
-    Zwraca (y_true, y_proba, eval_steps) w tym samym formacie co
-    IncrementalLogReg.fit_predict_steps.
+    Returns:
+        Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+        predykcji) w tym samym formacie co fit_predict_steps modeli przyrostowych;
+        dla pustego X_stream puste tablice.
+
+    Raises:
+        ValueError: gdy indeksy cech i etykiet się różnią, window_size nie jest
+            dodatnie, strumień nie zaczyna się po ostatnim kroku historii albo dane
+            uczące dla któregoś kroku zawierają tylko jedną klasę.
+        KeyError: gdy w danych brakuje kolumny time_col.
     """
     if not X_history.index.equals(y_history.index):
         raise ValueError("X_history i y_history muszą mieć identyczne indeksy.")

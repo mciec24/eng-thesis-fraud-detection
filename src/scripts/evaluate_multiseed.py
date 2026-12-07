@@ -1,3 +1,17 @@
+"""
+Ocena wszystkich algorytmów i wariantów w wielu przebiegach z różnymi ziarnami.
+
+Skrypt wczytuje hiperparametry wybrane podczas strojenia (katalog outputs/models),
+dla każdego ziarna uruchamia wybrane warianty, wyznacza próg na krokach 29-34
+i ocenia modele na krokach 35-49, również osobno dla kroków 35-42 i 43-49. Wyniki
+pojedynczych przebiegów, wyniki krok po kroku i podsumowania (średnia, odchylenie
+standardowe, odsetek przebiegów w przedziale średnia ± 1 odchylenie) zapisywane są
+w katalogu outputs/metrics.
+
+Przykład:
+    python3 src/scripts/evaluate_multiseed.py --seeds $(seq 2 21)
+"""
+
 import argparse
 from pathlib import Path
 import sys
@@ -50,7 +64,21 @@ DETERMINISTIC_JOBS = {("LogReg", "Batch"), ("LogReg", "Retrained")}
 
 def check_step35(frozen_proba: np.ndarray, online_proba: np.ndarray, steps: np.ndarray,
                  tag: str, atol: float) -> None:
-    """Frozen i Online przewidują krok 35 tym samym stanem po kroku 34 — predykcje muszą być równe."""
+    """
+    Sprawdza, czy warianty Frozen i Online dają te same predykcje dla kroku 35.
+
+    Oba warianty przewidują krok 35 modelem w stanie po kroku 34, więc ich predykcje
+    powinny być równe. Rozbieżność oznacza błąd w przygotowaniu wariantu zamrożonego
+    i jest zgłaszana jako ostrzeżenie.
+
+    Args:
+        frozen_proba: prawdopodobieństwa wariantu Frozen na krokach testowych.
+        online_proba: prawdopodobieństwa wariantu Online na krokach testowych.
+        steps: krok czasowy każdej predykcji.
+        tag: nazwa algorytmu wypisywana w ostrzeżeniu.
+        atol: dopuszczalna różnica bezwzględna (większa dla obliczeń na karcie
+            graficznej).
+    """
     first = steps == TEST_START_STEP
     if not np.allclose(frozen_proba[first], online_proba[first], atol=atol):
         max_diff = float(np.max(np.abs(frozen_proba[first] - online_proba[first])))
@@ -63,7 +91,24 @@ def check_step35(frozen_proba: np.ndarray, online_proba: np.ndarray, steps: np.n
 
 # MODELE TABELARYCZNE (LogReg, XGBoost)
 def run_tabular_batch(estimator: BaseEstimator, X_train, y_train, X_test, y_test) -> RunOutput:
-    """Model 1-28 -> próg na 29-34; model 1-34 -> test 35-49 (bez aktualizacji)."""
+    """
+    Przeprowadza przebieg wariantu wsadowego statycznego dla modelu tablicowego.
+
+    Model uczony na krokach 1-28 wyznacza predykcje dla kroków 29-34, na których
+    dobierany jest próg, a model uczony na krokach 1-34 wyznacza bez aktualizacji
+    predykcje testowe dla kroków 35-49.
+
+    Args:
+        estimator: niewytrenowany potok scikit-learn, klonowany przed każdym uczeniem.
+        X_train: cechy kroków 1-34.
+        y_train: etykiety kroków 1-34.
+        X_test: cechy kroków 35-49.
+        y_test: etykiety kroków 35-49.
+
+    Returns:
+        Krotka (etykiety 29-34, prawdopodobieństwa 29-34, etykiety testowe,
+        prawdopodobieństwa testowe, kroki czasowe predykcji testowych).
+    """
     mask = X_train["time_stamp"] <= HP_END_STEP
     thr_model = clone(estimator).fit(X_train.loc[mask], y_train.loc[mask])
     thr_proba = thr_model.predict_proba(X_train.loc[~mask])[:, 1]
@@ -76,7 +121,22 @@ def run_tabular_batch(estimator: BaseEstimator, X_train, y_train, X_test, y_test
 
 
 def run_tabular_retrained(estimator: BaseEstimator, X_train, y_train, X_test, y_test) -> RunOutput:
-    """Ponowne trenowanie krok po kroku: na 29-34 (próg) i na 35-49 (test)."""
+    """
+    Przeprowadza przebieg wariantu z ponownym trenowaniem dla modelu tablicowego.
+
+    Przed każdym krokiem t model uczony jest od początku na krokach 1, ..., t-1.
+    Predykcje z kroków 29-34 służą do doboru progu, a z kroków 35-49 do oceny.
+
+    Args:
+        estimator: niewytrenowany potok scikit-learn.
+        X_train: cechy kroków 1-34.
+        y_train: etykiety kroków 1-34.
+        X_test: cechy kroków 35-49.
+        y_test: etykiety kroków 35-49.
+
+    Returns:
+        Krotka w formacie zwracanym przez run_tabular_batch.
+    """
     mask = X_train["time_stamp"] <= HP_END_STEP
     thr_y, thr_proba, _ = retrain_predict_steps(
         estimator, X_train.loc[mask], y_train.loc[mask],
@@ -90,9 +150,27 @@ def run_tabular_retrained(estimator: BaseEstimator, X_train, y_train, X_test, y_
 
 def run_tabular_incremental(model, X_train, y_train, X_test, y_test, tag: str) -> MultiRunOutput:
     """
-    Jeden przebieg modelu przyrostowego daje dwa warianty:
-      Online — test-then-train: 1-28 -> 29-34 (próg) -> kopia na 35-49 (test),
-      Frozen — stan po 28 -> 29-34 bez aktualizacji (próg); stan po 34 -> 35-49 bez aktualizacji (test).
+    Przeprowadza jeden przebieg modelu przyrostowego dla wariantów Online i Frozen.
+
+    Model przechodzi kroki 1-28 w schemacie test-then-train. Wariant Frozen dobiera
+    próg na predykcjach dla kroków 29-34 wyznaczonych modelem w stanie po kroku 28,
+    a kroki 35-49 przewiduje modelem w stanie po kroku 34, w obu przypadkach bez
+    aktualizacji. Wariant Online kontynuuje cykl test-then-train na krokach 29-34
+    (próg), a następnie, na kopii modelu, na krokach 35-49 (test). Na końcu sprawdzana
+    jest zgodność obu wariantów dla kroku 35.
+
+    Args:
+        model: niewytrenowany model przyrostowy (IncrementalLogReg lub
+            IncrementalXGBoost).
+        X_train: cechy kroków 1-34.
+        y_train: etykiety kroków 1-34.
+        X_test: cechy kroków 35-49.
+        y_test: etykiety kroków 35-49.
+        tag: nazwa algorytmu wypisywana w komunikatach kontrolnych.
+
+    Returns:
+        Słownik z kluczami "Online" i "Frozen"; wartości to krotki w formacie
+        zwracanym przez run_tabular_batch.
     """
     mask = X_train["time_stamp"] <= HP_END_STEP
     X_thr, y_thr = X_train.loc[~mask], y_train.loc[~mask]
@@ -122,7 +200,20 @@ def run_tabular_incremental(model, X_train, y_train, X_test, y_test, tag: str) -
 
 # GRAPHSAGE
 def run_gnn_batch(ctx: Dict[str, Any], seed: int) -> RunOutput:
-    """Model 1-28 -> próg na 29-34; model 1-34 -> test 35-49 (bez aktualizacji)."""
+    """
+    Przeprowadza przebieg wariantu wsadowego statycznego dla GraphSAGE.
+
+    Sieć uczona na podgrafie kroków 1-28 wyznacza predykcje dla kroków 29-34 (próg),
+    a sieć uczona na podgrafie kroków 1-34 - predykcje testowe dla kroków 35-49.
+    Każdy krok przewidywany jest na podstawie własnego podgrafu.
+
+    Args:
+        ctx: kontekst zwrócony przez load_gnn_context.
+        seed: ziarno losowości.
+
+    Returns:
+        Krotka w formacie zwracanym przez run_tabular_batch.
+    """
     data, step_cache, device = ctx["data"], ctx["step_cache"], ctx["device"]
 
     def fit(start: int, end: int):
@@ -141,7 +232,20 @@ def run_gnn_batch(ctx: Dict[str, Any], seed: int) -> RunOutput:
 
 
 def run_gnn_retrained(ctx: Dict[str, Any], seed: int) -> RunOutput:
-    """Ponowne trenowanie krok po kroku (okno rosnące): na 29-34 (próg) i na 35-49 (test)."""
+    """
+    Przeprowadza przebieg wariantu z ponownym trenowaniem dla GraphSAGE.
+
+    Przed każdym krokiem t sieć uczona jest od początku na podgrafie kroków
+    1, ..., t-1 (okno rosnące). Predykcje z kroków 29-34 służą do doboru progu,
+    a z kroków 35-49 do oceny.
+
+    Args:
+        ctx: kontekst zwrócony przez load_gnn_context.
+        seed: ziarno losowości.
+
+    Returns:
+        Krotka w formacie zwracanym przez run_tabular_batch.
+    """
     common = (ctx["data"], ctx["arch_name"], ctx["in_channels"], ctx["params"])
     kwargs = dict(step_cache=ctx["step_cache"], random_state=seed, verbose=False)
     thr_y, thr_proba, _ = retrain_predict_graph_steps(
@@ -154,7 +258,21 @@ def run_gnn_retrained(ctx: Dict[str, Any], seed: int) -> RunOutput:
 
 
 def run_gnn_incremental(ctx: Dict[str, Any], seed: int) -> MultiRunOutput:
-    """Jeden przebieg IncrementalGraphSAGE daje warianty Online i Frozen (jak w run_tabular_incremental)."""
+    """
+    Przeprowadza jeden przebieg przyrostowego GraphSAGE dla wariantów Online i Frozen.
+
+    Przebieg jest analogiczny do run_tabular_incremental. Ponieważ obliczenia na karcie
+    graficznej nie są w pełni deterministyczne, zgodność wariantów dla kroku 35
+    sprawdzana jest z większą tolerancją.
+
+    Args:
+        ctx: kontekst zwrócony przez load_gnn_context.
+        seed: ziarno losowości.
+
+    Returns:
+        Słownik z kluczami "Online" i "Frozen"; wartości to krotki w formacie
+        zwracanym przez run_tabular_batch.
+    """
     data, step_cache, device = ctx["data"], ctx["step_cache"], ctx["device"]
     model = IncrementalGraphSAGE(
         in_channels=ctx["in_channels"], arch_name=ctx["arch_name"], **ctx["params"],
@@ -189,6 +307,24 @@ def run_gnn_incremental(ctx: Dict[str, Any], seed: int) -> MultiRunOutput:
 
 
 def load_gnn_context(payload_path: Path, cache: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Wczytuje konfigurację GraphSAGE wybraną podczas strojenia i przygotowuje graf.
+
+    Graf i podgrafy kroków czasowych wczytywane są raz dla każdego typu grafu
+    i przechowywane w słowniku cache, dzięki czemu warianty wsadowe i przyrostowe
+    korzystają z tych samych danych.
+
+    Args:
+        payload_path: ścieżka do pliku .pt zapisanego podczas strojenia GraphSAGE.
+        cache: słownik wczytanych grafów, uzupełniany przez funkcję.
+
+    Returns:
+        Słownik z kluczami data, step_cache, device, arch_name, graph_type,
+        in_channels i params.
+
+    Raises:
+        FileNotFoundError: gdy plik payload_path nie istnieje.
+    """
     if not payload_path.exists():
         raise FileNotFoundError(f"Brak {payload_path}. Najpierw uruchom główny skrypt GraphSAGE.")
     payload = torch.load(payload_path, weights_only=False, map_location="cpu")
@@ -207,17 +343,45 @@ def load_gnn_context(payload_path: Path, cache: Dict[str, Any]) -> Dict[str, Any
 
 # METRYKI
 def pct_in_1std(x: pd.Series) -> float:
-    """Procent przebiegów, których wynik mieści się w przedziale średnia ± 1 odchylenie standardowe."""
+    """
+    Oblicza odsetek wyników w przedziale średnia ± 1 odchylenie standardowe.
+
+    Args:
+        x: wartości jednej miary z kolejnych przebiegów.
+
+    Returns:
+        Odsetek w procentach; NaN, gdy wyników jest mniej niż dwa lub odchylenie
+        wynosi 0 (wariant deterministyczny).
+    """
     x = x.dropna()
-    if len(x) < 2 or x.std() == 0:      # jeden przebieg albo model deterministyczny
+    if len(x) < 2 or x.std() == 0:
         return np.nan
-    m, s = x.mean(), x.std()            # std w pandas = odchylenie z próby (ddof=1)
+    m, s = x.mean(), x.std()
     return 100.0 * float(((x >= m - s) & (x <= m + s)).mean())
 
 
 def evaluate_run(
     algorithm: str, variant: str, config: str, seed: int, output: RunOutput, run_time_s: float
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """
+    Wyznacza próg i oblicza miary jakości dla jednego przebiegu jednego wariantu.
+
+    Próg maksymalizujący F1 wyznaczany jest na predykcjach z kroków 29-34, a następnie
+    stosowany bez zmian do kroków testowych. Precyzja, czułość, F1 i PR-AUC liczone są
+    dla całego okresu testowego oraz osobno dla kroków 35-42 i 43-49, łącznie dla
+    wszystkich transakcji danego okresu.
+
+    Args:
+        algorithm: nazwa algorytmu.
+        variant: nazwa wariantu (Batch, Retrained, Online lub Frozen).
+        config: opis hiperparametrów zapisywany w wynikach.
+        seed: ziarno przebiegu.
+        output: krotka predykcji w formacie zwracanym przez run_tabular_batch.
+        run_time_s: czas przebiegu w sekundach.
+
+    Returns:
+        Krotka (słownik z wynikami przebiegu, ramka danych z wynikami krok po kroku).
+    """
     thr_y, thr_proba, test_y, test_proba, test_steps = output
     threshold, val_f1 = find_best_threshold(thr_y, thr_proba)
 
@@ -243,7 +407,6 @@ def evaluate_run(
                 "tn", "fp", "fn", "tp"]:
         row[key] = global_res[key]
 
-    # Metryki okresów: predykcje z całego okresu łącznie (= suma macierzy pomyłek kroków).
     for label, period_mask in [
         (f"{TEST_START_STEP}_{SHIFT_STEP - 1}", test_steps < SHIFT_STEP),
         (f"{SHIFT_STEP}_{TEST_END_STEP}", test_steps >= SHIFT_STEP),
@@ -269,23 +432,32 @@ def evaluate_run(
 
 def summarize_and_save(df_runs: pd.DataFrame, df_per_step: pd.DataFrame,
                        seeds_label: str, suffix: str = "") -> None:
-    """Liczy podsumowanie (średnia, odch., % w ±1 odch.) dla każdego algorytmu i wariantu,
-    wypisuje tabele i zapisuje pliki CSV z końcówką `suffix`."""
+    """
+    Podsumowuje przebiegi, wypisuje tabele wyników i zapisuje je w plikach CSV.
+
+    Dla każdego algorytmu i wariantu liczona jest średnia, odchylenie standardowe
+    i odsetek przebiegów w przedziale średnia ± 1 odchylenie. Pliki zapisywane są
+    w katalogu outputs/metrics z końcówką suffix w nazwie.
+
+    Args:
+        df_runs: wyniki pojedynczych przebiegów (wiersze zwrócone przez evaluate_run).
+        df_per_step: wyniki krok po kroku wszystkich przebiegów.
+        seeds_label: opis użytych ziaren wypisywany w nagłówku.
+        suffix: końcówka nazw plików wynikowych.
+    """
     summary_metrics = [
         "pr_auc", "roc_auc", "f1", "precision", "recall", "threshold",
         f"pr_auc_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"pr_auc_{SHIFT_STEP}_{TEST_END_STEP}",
         f"f1_{TEST_START_STEP}_{SHIFT_STEP - 1}", f"f1_{SHIFT_STEP}_{TEST_END_STEP}",
         "run_time_s",
     ]
-    # Dla każdej metryki: średnia, odchylenie standardowe i % przebiegów w przedziale średnia ± 1 odch.
+
     grouped = df_runs.groupby(["algorithm", "variant"], sort=False)[summary_metrics].agg(
         ["mean", "std", pct_in_1std]
     )
     grouped.columns = [f"{m}_{stat}" for m, stat in grouped.columns]
     df_summary = grouped.reset_index()
 
-    # Tabela czytelna: "średnia ± odch. (procent przebiegów w ±1 odch.)";
-    # dla modeli deterministycznych (odch. = 0) tylko średnia.
     df_pretty = df_summary[["algorithm", "variant"]].copy()
     for m in summary_metrics:
         df_pretty[m] = [
@@ -355,8 +527,16 @@ def summarize_and_save(df_runs: pd.DataFrame, df_per_step: pd.DataFrame,
 
 # MAIN
 def parse_args() -> argparse.Namespace:
+    """
+    Wczytuje argumenty wiersza poleceń.
+
+    Argumenty pozwalają wybrać ziarna (domyślnie 2-21), algorytmy, warianty oraz
+    końcówkę nazw plików wynikowych.
+
+    Returns:
+        Przestrzeń nazw z polami seeds, suffix, algorithms i variants.
+    """
     parser = argparse.ArgumentParser(description="Ewaluacja multi-seed wszystkich modeli.")
-    # Ziarno 1 użyte do strojenia hiperparametrów, dlatego ewaluacja na ziarnach 2-21.
     parser.add_argument("--seeds", type=int, nargs="+", default=list(range(2, 22)))
     parser.add_argument(
         "--suffix", default="",
@@ -375,6 +555,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """
+    Uruchamia ocenę wielu przebiegów dla wybranych algorytmów i wariantów.
+
+    Dla każdego algorytmu wczytywane są hiperparametry zapisane podczas strojenia
+    i tworzona jest lista zadań. Każde zadanie uruchamiane jest dla wszystkich ziaren,
+    z wyjątkiem wariantów deterministycznych, liczonych tylko raz. Czas przebiegu
+    mierzony jest z synchronizacją karty graficznej, a wyniki przekazywane są do
+    summarize_and_save.
+    """
     args = parse_args()
     print(f"[INFO] Seedy: {args.seeds} | algorytmy: {args.algorithms} | warianty: {args.variants}")
 

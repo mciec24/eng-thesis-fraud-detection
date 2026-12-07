@@ -1,3 +1,15 @@
+"""
+Eksperyment dla GraphSAGE z ponownym trenowaniem przed każdym krokiem.
+
+Skrypt korzysta z konfiguracji i hiperparametrów zapisanych przez skrypt wsadowego
+GraphSAGE (outputs/models/best_graphsage_batch_model.pt). Przed każdym krokiem t sieć
+uczona jest od początku na podgrafie kroków 1, ..., t-1 (okno rosnące) albo, gdy
+ustawiono WINDOW_SIZE, na podgrafie WINDOW_SIZE ostatnich kroków (okno przesuwne).
+Próg maksymalizujący F1 wyznaczany jest na predykcjach z kroków 29-34 uzyskanych tą
+samą procedurą, a ocena na krokach 35-49 obejmuje próg 0,5 i próg wyznaczony. Wyniki
+zapisywane są do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -35,6 +47,18 @@ VARIANT_NAME = "Retrained"
 
 
 def main() -> None:
+    """
+    Przeprowadza dobór progu i ocenę wariantu z ponownym trenowaniem dla GraphSAGE.
+
+    Dla okna rosnącego wykonywana jest kontrola spójności: model wytrenowany przed
+    krokiem 35 uczy się na tych samych danych (kroki 1-34) co zapisany model wsadowy,
+    więc ich predykcje dla kroku 35 powinny być zbliżone. Ze względu na niedeterminizm
+    obliczeń na karcie graficznej porównywane jest PR-AUC dla tego kroku, a różnica
+    większa niż 0,02 zgłaszana jest jako ostrzeżenie.
+
+    Raises:
+        FileNotFoundError: gdy brak pliku z konfiguracją wsadowego GraphSAGE.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Urządzenie obliczeniowe: {device}")
 

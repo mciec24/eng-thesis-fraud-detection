@@ -1,3 +1,19 @@
+"""
+Eksperyment dla wsadowej sieci GraphSAGE (wariant wsadowy statyczny).
+
+Dla każdej z czterech konfiguracji (sieć dwuwarstwowa lub trójwarstwowa z połączeniem
+rezydualnym, graf skierowany lub nieskierowany) skrypt kolejno:
+    1. ocenia model bazowy z ustalonymi z góry hiperparametrami i progiem 0,5,
+    2. stroi hiperparametry biblioteką Optuna (czasowa walidacja krzyżowa na krokach
+       1-28, kryterium PR-AUC) i ocenia model ze strojonymi hiperparametrami,
+       uczony na krokach 1-34, przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 na podstawie modelu
+       uczonego na krokach 1-28 i ocenia model finalny z tym progiem.
+Do pliku outputs/models/best_graphsage_batch_model.pt zapisywana jest konfiguracja
+o najwyższym walidacyjnym PR-AUC, a wyniki wszystkich etapów i prób strojenia -
+do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -30,6 +46,16 @@ RANDOM_SEED = 1
 
 
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę wsadowego GraphSAGE dla wszystkich konfiguracji.
+
+    Każda sieć uczona jest pełnowsadowo na podgrafie obejmującym wszystkie kroki zakresu
+    uczącego, a predykcje wyznaczane są osobno dla podgrafu każdego kroku. Przed
+    utworzeniem każdej sieci ustawiane jest to samo ziarno, dzięki czemu model bazowy,
+    model finalny i model do wyznaczania progu startują z powtarzalnych wag
+    początkowych. Próg wyznaczany jest na modelu w stanie wcześniejszym (uczonym na
+    krokach 1-28) niż model oceniany na zbiorze testowym (uczony na krokach 1-34).
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Urządzenie obliczeniowe: {device}")
 

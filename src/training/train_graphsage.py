@@ -1,7 +1,10 @@
+"""
+Uczenie, ponowne trenowanie i strojenie hiperparametrów wsadowego GraphSAGE.
+"""
+
 import copy
 from typing import Any, Dict, List, Optional, Tuple
 import warnings
-
 import numpy as np
 import optuna
 from optuna.samplers import TPESampler
@@ -33,7 +36,20 @@ BASELINE_PARAMS: Dict[str, Any] = {
 
 
 def graph_cv_folds(data: Data, hp_end_step: int = 28) -> List[Tuple[int, int, int, int]]:
-    """Te same podziały co w modelach tablicowych (get_temporal_cv_splits), zapisane jako zakresy kroków."""
+    """
+    Wyznacza podziały czasowej walidacji krzyżowej jako zakresy kroków czasowych.
+
+    Podziały są identyczne jak w modelach tablicowych (get_temporal_cv_splits), ale
+    zwracane jako zakresy kroków, z których wycinane są podgrafy.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        hp_end_step: ostatni krok czasowy wykorzystywany przy strojeniu.
+
+    Returns:
+        Lista krotek (pierwszy krok uczący, ostatni krok uczący, pierwszy krok
+        walidacyjny, ostatni krok walidacyjny), po jednej na podział.
+    """
     steps = data.time_stamp[data.time_stamp <= hp_end_step].cpu().numpy()
     steps_df = pd.DataFrame({"time_stamp": steps})
     folds = []
@@ -50,7 +66,23 @@ def train_full_batch_graphsage(
     lr: float = 1e-3,
     weight_decay: float = 5e-4,
 ) -> nn.Module:
-    """Trenuje model GraphSAGE wsadowo (full-batch) na podgrafie treningowym, od nowego optymalizatora."""
+    """
+    Uczy sieć GraphSAGE pełnowsadowo na podgrafie uczącym.
+
+    Przy każdym wywołaniu tworzony jest nowy optymalizator Adam, więc uczenie nie
+    korzysta ze stanu optymalizatora z wcześniejszych treningów.
+
+    Args:
+        model: sieć do wytrenowania.
+        train_subgraph: podgraf uczący w postaci krotki
+            (x, edge_index, y, labeled_mask).
+        epochs: liczba epok.
+        lr: współczynnik uczenia.
+        weight_decay: współczynnik regularyzacji L2 wag.
+
+    Returns:
+        Wytrenowana sieć (ten sam obiekt co model).
+    """
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     train_epochs(model, optimizer, nn.CrossEntropyLoss(), train_subgraph, epochs)
     return model
@@ -64,7 +96,26 @@ def fit_graphsage(
     seed: int,
     device: torch.device,
 ) -> nn.Module:
-    """Ziarno -> nowy model -> trening od zera. Jedno miejsce dla wszystkich treningów wsadowych."""
+    """
+    Tworzy nową sieć GraphSAGE i uczy ją od początku na podgrafie uczącym.
+
+    Ziarno ustawiane jest przed utworzeniem sieci, więc wagi początkowe zależą wyłącznie
+    od argumentu seed. Funkcja jest wspólna dla wszystkich treningów wsadowych:
+    strojenia, modelu finalnego, modelu do doboru progu i ponownego trenowania.
+
+    Args:
+        train_subgraph: podgraf uczący w postaci krotki
+            (x, edge_index, y, labeled_mask).
+        arch_name: nazwa architektury ("2-Layer-Base" lub "3-Layer-Residual").
+        in_channels: liczba cech wejściowych wierzchołka.
+        params: hiperparametry (hidden_channels, dropout, aggr, lr, weight_decay,
+            epochs).
+        seed: ziarno losowości.
+        device: urządzenie obliczeń.
+
+    Returns:
+        Wytrenowana sieć.
+    """
     set_seed(seed)
     model = build_graphsage_model(
         arch_name=arch_name,
@@ -96,12 +147,32 @@ def retrain_predict_graph_steps(
     verbose: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Wsadowy GraphSAGE z ponownym trenowaniem po każdym kroku (batch retraining).
-    Dla każdego kroku t z [stream_start, stream_end]:
-      1. nowy model (ten sam seed i hiperparametry co model wsadowy) trenowany OD ZERA
-         na podgrafie kroków 1..t-1 (albo t-window_size..t-1 przy oknie przesuwnym),
-      2. predykcja dla kroku t (bez aktualizacji wag).
-    Etykiety kroku t trafiają do danych uczących dopiero przy kroku t+1.
+    Wyznacza predykcje kroków sieciami trenowanymi od początku przed każdym krokiem.
+
+    Dla każdego kroku t z przedziału od stream_start do stream_end nowa sieć, z tymi
+    samymi hiperparametrami i ziarnem co model wsadowy, uczona jest od początku na
+    podgrafie kroków 1, ..., t-1 (okno rosnące) albo t-window_size, ..., t-1 (okno
+    przesuwne), a następnie wyznacza bez aktualizacji wag predykcje dla kroku t.
+    Etykiety kroku t trafiają do danych uczących dopiero przed kolejnym krokiem. Po
+    każdym kroku sieć jest usuwana, a pamięć karty graficznej zwalniana.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        arch_name: nazwa architektury.
+        in_channels: liczba cech wejściowych wierzchołka.
+        params: hiperparametry sieci.
+        stream_start: pierwszy przewidywany krok czasowy.
+        stream_end: ostatni przewidywany krok czasowy.
+        device: urządzenie obliczeń.
+        step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+        window_size: None oznacza okno rosnące; liczba k - okno przesuwne obejmujące
+            k ostatnich kroków.
+        random_state: ziarno losowości każdej sieci.
+        verbose: czy wypisywać zakres kroków uczących dla każdego kroku.
+
+    Returns:
+        Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+        predykcji).
     """
     y_true: List[int] = []
     y_proba: List[float] = []
@@ -144,10 +215,31 @@ def tune_batch_graphsage(
     random_state: int = 1,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """
-    Optymalizuje hiperparametry wsadowego GraphSAGE za pomocą Optuny (TPE)
-    w 4-foldowym Temporal CV na krokach 1-28 (średnia makro PR-AUC po blokach
-    17-19, 20-22, 23-25, 26-28).
-    Kroki 29-34 pozostają nietknięte pod dobór progu decyzyjnego w Step 3.
+    Dobiera hiperparametry wsadowego GraphSAGE za pomocą biblioteki Optuna.
+
+    Każda próba oceniana jest w czterech podziałach czasowej walidacji krzyżowej na
+    krokach 1-28, a kryterium jest średnie PR-AUC z bloków 17-19, 20-22, 23-25
+    i 26-28. W każdym podziale sieć uczona jest z odrębnym ziarnem
+    (100 * random_state + numer podziału). Pierwszą próbą jest konfiguracja bazowa
+    (BASELINE_PARAMS). Próby generujące wartości nieskończone lub nieokreślone są
+    odrzucane. Kroki 29-34 nie są wykorzystywane i pozostają do doboru progu.
+
+    Args:
+        data: pełny graf zbioru Elliptic.
+        in_channels: liczba cech wejściowych wierzchołka.
+        arch_name: nazwa architektury.
+        device: urządzenie obliczeń.
+        step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+        cv_folds: podziały walidacji krzyżowej; None oznacza podziały z graph_cv_folds.
+        n_trials: liczba prób.
+        random_state: ziarno algorytmu TPE i podstawa ziaren podziałów.
+
+    Returns:
+        Krotka (najlepsze hiperparametry, ramka danych z wynikami wszystkich prób
+        posortowana malejąco według walidacyjnego PR-AUC).
+
+    Raises:
+        RuntimeError: gdy żadna próba nie zakończyła się poprawnie.
     """
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     folds = cv_folds if cv_folds is not None else graph_cv_folds(data)
@@ -162,6 +254,22 @@ def tune_batch_graphsage(
     trial_rows: List[Dict[str, Any]] = []
 
     def objective(trial: optuna.Trial) -> float:
+        """
+        Ocenia jedną konfigurację hiperparametrów zaproponowaną przez Optunę.
+
+        Podziały, w których blok walidacyjny nie zawiera transakcji nielegalnych, są
+        pomijane z ostrzeżeniem.
+
+        Args:
+            trial: bieżąca próba Optuny.
+
+        Returns:
+            Średnie walidacyjne PR-AUC z podziałów.
+
+        Raises:
+            optuna.TrialPruned: gdy predykcje zawierają wartości nieskończone lub
+                nieokreślone.
+        """
         nonlocal best_pr_auc, best_params
 
         if torch.cuda.is_available():

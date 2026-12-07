@@ -1,3 +1,10 @@
+"""
+Przygotowanie i wczytywanie danych grafowych zbioru Elliptic dla sieci GraphSAGE.
+
+Moduł buduje z surowych plików CSV obiekty torch_geometric.data.Data w dwóch
+wersjach - z grafem skierowanym i nieskierowanym - i zapisuje je w katalogu
+data/processed.
+"""
 import os
 from pathlib import Path
 
@@ -15,6 +22,27 @@ def prepare_data_graphsage(
     csv_path_edges=ROOT_DIR / "data" / "raw" / "elliptic_txs_edgelist.csv",
     output_dir=ROOT_DIR / "data" / "processed",
 ) -> None:
+    """
+    Buduje graf transakcji Elliptic i zapisuje go w wersji skierowanej i nieskierowanej.
+
+    Transakcje są sortowane według kroku czasowego i identyfikatora, a identyfikatory
+    txId zamieniane na kolejne indeksy wierzchołków. Krawędzie wskazujące na nieznane
+    transakcje są usuwane. Etykiety kodowane są jako 1 (nielegalna), 0 (legalna)
+    i 2 (nieznana); wierzchołki z etykietą 2 pozostają w grafie i służą do przekazywania
+    informacji od sąsiadów. Funkcja sprawdza również, że każda krawędź łączy transakcje
+    z tego samego kroku czasowego, co pozwala wycinać podgrafy krok po kroku.
+
+    Args:
+        csv_path_classes: ścieżka do pliku z etykietami transakcji.
+        csv_path_features: ścieżka do pliku z cechami transakcji (bez nagłówka).
+        csv_path_edges: ścieżka do pliku z listą krawędzi.
+        output_dir: katalog, w którym zapisywane są pliki
+            graphsage_data_directed.pt i graphsage_data_undirected.pt.
+
+    Raises:
+        ValueError: gdy występują brakujące lub nieznane etykiety klas albo krawędzie
+            łączące transakcje z różnych kroków czasowych.
+    """
     print("[INFO] Wczytywanie surowych danych...")
     classes = pd.read_csv(csv_path_classes)
     edges = pd.read_csv(csv_path_edges)
@@ -100,6 +128,20 @@ def load_processed_data_graphsage(
     graph_type: str = "directed",
     processed_dir=ROOT_DIR / "data" / "processed",
 ) -> Data:
+    """
+    Wczytuje graf przygotowany wcześniej przez prepare_data_graphsage.
+
+    Args:
+        graph_type: wersja grafu - "directed" (skierowany) lub "undirected" (nieskierowany).
+        processed_dir: katalog z zapisanymi plikami grafu.
+
+    Returns:
+        Obiekt Data z cechami (x), krawędziami (edge_index), etykietami (y),
+        krokami czasowymi (time_stamp) oraz maskami train_mask, val_mask i test_mask.
+
+    Raises:
+        FileNotFoundError: gdy plik grafu nie istnieje.
+    """
     data_path = os.path.join(processed_dir, f"graphsage_data_{graph_type}.pt")
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"Not found: {data_path}.")

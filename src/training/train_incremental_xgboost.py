@@ -1,6 +1,9 @@
+"""
+Strojenie hiperparametrów przyrostowego XGBoosta w ocenie sekwencyjnej.
+"""
+
 from typing import Any, Dict, List, Optional, Tuple
 import warnings
-
 import numpy as np
 import optuna
 import pandas as pd
@@ -19,13 +22,38 @@ def tune_incremental_xgboost(
     block_size: int = 3,
 ) -> Tuple[IncrementalXGBoost, Dict[str, Any], np.ndarray, np.ndarray, pd.DataFrame]:
     """
-    Optymalizuje hiperparametry IncrementalXGBoost za pomocą Optuny (TPE)
-    w schemacie prequential z funkcją celu w 100% symetryczną z Batch Temporal CV:
-    - krok 1: init,
-    - kroki 2..(hp_start_step - 1): burn-in (pomijane w metryce),
-    - kroki hp_start_step..hp_end_step: średnia makro PR-AUC po blokach długości block_size
-      (domyślnie 4 bloki: 17-19, 20-22, 23-25, 26-28).
-    Kroki > hp_end_step (29-34) pozostają nietknięte pod dobór progu decyzyjnego.
+    Dobiera hiperparametry przyrostowego XGBoosta za pomocą biblioteki Optuna.
+
+    Każda konfiguracja przechodzi kroki od 1 do hp_end_step w schemacie test-then-train.
+    Pierwszy krok służy do inicjalizacji, predykcje z kroków od 2 do hp_start_step - 1
+    stanowią okres rozgrzewki i są pomijane, a predykcje z kroków od hp_start_step do
+    hp_end_step oceniane są w blokach długości block_size. Kryterium jest średnie PR-AUC
+    z bloków (domyślnie 17-19, 20-22, 23-25 i 26-28), czyli te same bloki co w czasowej
+    walidacji krzyżowej modeli wsadowych. Przestrzeń poszukiwań jest taka sama jak dla
+    wsadowego XGBoosta, z wyjątkiem liczby drzew, zastąpionej liczbą drzew dokładanych
+    w każdym kroku (trees_per_step). Pierwszą próbą jest konfiguracja bazowa, a próby
+    generujące wartości nieskończone lub nieokreślone są odrzucane. Kroki po
+    hp_end_step nie są wykorzystywane i pozostają do doboru progu.
+
+    Args:
+        X_train: cechy kroków uczących wraz z kolumną time_stamp.
+        y_train: etykiety o tym samym indeksie co X_train.
+        n_trials: liczba prób.
+        random_state: ziarno algorytmu TPE i modeli.
+        hp_start_step: pierwszy krok oceniany przy strojeniu.
+        hp_end_step: ostatni krok oceniany przy strojeniu.
+        block_size: długość bloku walidacyjnego w krokach.
+
+    Returns:
+        Krotka (najlepszy model w stanie po kroku hp_end_step, jego hiperparametry,
+        etykiety i prawdopodobieństwa z kroków od hp_start_step do hp_end_step,
+        ramka danych z wynikami wszystkich prób posortowana malejąco według
+        walidacyjnego PR-AUC).
+
+    Raises:
+        ValueError: gdy indeksy X_train i y_train się różnią, block_size nie jest
+            dodatnie lub liczba ocenianych kroków nie jest jego wielokrotnością.
+        RuntimeError: gdy żadna próba nie zakończyła się poprawnie.
     """
     if not X_train.index.equals(y_train.index):
         raise ValueError("X_train i y_train muszą mieć identyczne indeksy.")
@@ -61,6 +89,23 @@ def tune_incremental_xgboost(
     trial_rows: List[Dict[str, Any]] = []
 
     def objective(trial: optuna.Trial) -> float:
+        """
+        Ocenia jedną konfigurację hiperparametrów zaproponowaną przez Optunę.
+
+        Bloki, w których nie ma transakcji nielegalnych, są pomijane z ostrzeżeniem.
+        Najlepszy dotąd model zapamiętywany jest wraz z predykcjami, aby nie trzeba było
+        uczyć go ponownie po zakończeniu strojenia.
+
+        Args:
+            trial: bieżąca próba Optuny.
+
+        Returns:
+            Średnie walidacyjne PR-AUC z bloków.
+
+        Raises:
+            optuna.TrialPruned: gdy predykcje zawierają wartości nieskończone lub
+                nieokreślone.
+        """
         nonlocal best_pr_auc, best_bundle
 
         params: Dict[str, Any] = {

@@ -1,3 +1,12 @@
+"""
+Miary jakości i dobór progu decyzyjnego wspólne dla wszystkich algorytmów i wariantów.
+
+Moduł oblicza miary globalne i krok po kroku na podstawie etykiet i prawdopodobieństw
+klasy nielegalnej, niezależnie od biblioteki, w której zaimplementowano model, oraz
+wyznacza próg maksymalizujący miarę F1. Klasa pozytywna (1) oznacza transakcję
+nielegalną.
+"""
+
 from typing import Any, Dict, List, Optional, Tuple
 import warnings
 
@@ -21,6 +30,25 @@ def evaluate_model(
     y_proba: np.ndarray | pd.Series,
     model_name: str = "Model",
 ) -> Dict[str, Any]:
+    """
+    Oblicza miary jakości klasyfikacji i wypisuje je w konsoli.
+
+    Miary zależne od progu (accuracy, precyzja, czułość, swoistość, FPR, F1 i macierz
+    pomyłek) liczone są na podstawie y_pred, a PR-AUC (average precision) i ROC-AUC -
+    na podstawie y_proba. Jeśli y_true zawiera tylko jedną klasę, PR-AUC i ROC-AUC
+    są niezdefiniowane (NaN); swoistość i FPR mają wartość NaN, gdy brak przykładów
+    klasy negatywnej.
+
+    Args:
+        y_true: prawdziwe etykiety (1 - nielegalna, 0 - legalna).
+        y_pred: etykiety przewidziane przez model po zastosowaniu progu.
+        y_proba: prawdopodobieństwa klasy nielegalnej.
+        model_name: nazwa wypisywana w nagłówku wyników.
+
+    Returns:
+        Słownik z miarami: accuracy, precision, recall, specificity, fpr, f1, roc_auc,
+        pr_auc oraz elementami macierzy pomyłek tn, fp, fn i tp.
+    """
     y_true_arr = np.asarray(y_true)
     y_pred_arr = np.asarray(y_pred)
     y_proba_arr = np.asarray(y_proba)
@@ -34,18 +62,17 @@ def evaluate_model(
     pr_auc = float(average_precision_score(y_true_arr, y_proba_arr)) if has_both else np.nan
 
     tn, fp, fn, tp = confusion_matrix(y_true_arr, y_pred_arr, labels=[0, 1]).ravel()
-    # Brak klasy negatywnej -> metryka niezdefiniowana (NaN), a nie 0.0
     specificity = float(tn / (tn + fp)) if (tn + fp) > 0 else np.nan
     fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else np.nan
 
     print(f"\n--- Wyniki dla: {model_name} ---")
-    print(f"Accuracy:    {acc:.4f} (Metryka pomocnicza - silne niezbalansowanie klas)")
+    print(f"Accuracy:    {acc:.4f} ")
     print(f"Precision:   {precision:.4f} (Odsetek poprawnie wykrytych wśród oflagowanych jako illicit)")
     print(f"Recall:      {recall:.4f} (Odsetek wykrytych transakcji illicit)")
     print(f"Specificity: {specificity:.4f} | FPR: {fpr:.4f}")
     print(f"F1-Score:    {f1:.4f}")
     print(f"ROC-AUC:     {roc_auc:.4f}")
-    print(f"PR-AUC:      {pr_auc:.4f} (Kluczowa metryka)")
+    print(f"PR-AUC:      {pr_auc:.4f}")
     print(f"Confusion Matrix -> TN: {tn} | FP: {fp} | FN: {fn} | TP: {tp}")
 
     return {
@@ -70,6 +97,21 @@ def evaluate_predictions(
     threshold: float,
     step_name: str,
 ) -> Dict[str, Any]:
+    """
+    Zamienia prawdopodobieństwa na etykiety za pomocą progu i oblicza miary jakości.
+
+    Transakcja jest klasyfikowana jako nielegalna, gdy prawdopodobieństwo jest większe
+    lub równe progowi.
+
+    Args:
+        y_true: prawdziwe etykiety.
+        y_proba: prawdopodobieństwa klasy nielegalnej.
+        threshold: próg decyzyjny.
+        step_name: nazwa etapu eksperymentu zapisywana w wynikach.
+
+    Returns:
+        Słownik zwracany przez evaluate_model uzupełniony o klucz step_name.
+    """
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
     y_pred = (y_proba_arr >= threshold).astype(int)
@@ -90,6 +132,21 @@ def evaluate_per_step(
     eval_steps: np.ndarray | pd.Series,
     threshold: float,
 ) -> pd.DataFrame:
+    """
+    Oblicza miary jakości osobno dla każdego kroku czasowego.
+
+    Args:
+        y_true: prawdziwe etykiety.
+        y_proba: prawdopodobieństwa klasy nielegalnej.
+        eval_steps: krok czasowy każdej predykcji.
+        threshold: próg decyzyjny.
+
+    Returns:
+        Ramka danych z jednym wierszem na krok czasowy i kolumnami time_stamp,
+        n_samples, n_illicit, pr_auc, roc_auc, f1, precision, recall, tn, fp, fn i tp.
+        PR-AUC i ROC-AUC mają wartość NaN w krokach, w których występuje tylko jedna
+        klasa.
+    """
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
     eval_steps_arr = np.asarray(eval_steps)
@@ -132,7 +189,26 @@ def evaluate_batch_stage(
     y_proba: np.ndarray | pd.Series,
     steps: np.ndarray | pd.Series,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
-    """Liczy metryki globalne i krok po kroku dla modelu wsadowego (niezależnie od biblioteki ML)."""
+    """
+    Oblicza miary globalne i krok po kroku dla jednego etapu eksperymentu.
+
+    Funkcja nie zależy od biblioteki, w której zaimplementowano model - przyjmuje
+    wyłącznie etykiety, prawdopodobieństwa i kroki czasowe. Wykorzystywana jest
+    bezpośrednio dla wariantów wsadowych oraz pośrednio przez evaluate_frozen_stage
+    i evaluate_online_stage.
+
+    Args:
+        stage_name: nazwa etapu zapisywana w wynikach.
+        threshold: próg decyzyjny.
+        y_true: prawdziwe etykiety.
+        y_proba: prawdopodobieństwa klasy nielegalnej.
+        steps: krok czasowy każdej predykcji.
+
+    Returns:
+        Krotka (wyniki globalne, wyniki krok po kroku). Wyniki globalne to słownik
+        z evaluate_predictions uzupełniony o próg, a wyniki krok po kroku to ramka danych
+        z evaluate_per_step z dodatkowymi kolumnami stage i variant.
+    """
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
     steps_arr = np.asarray(steps)
@@ -167,9 +243,27 @@ def evaluate_frozen_stage(
     default_threshold: float = 0.5,
 ) -> Tuple[List[Dict[str, Any]], pd.DataFrame, float, float]:
     """
-    Wariant Incremental Frozen (symetryczny do Batch Frozen):
-    próg wyznaczany na predykcjach stanu po kroku 28 dla 29-34 (bez aktualizacji),
-    test = stan po kroku 34 dla 35-49 (bez aktualizacji).
+    Ocenia przyrostowy wariant zamrożony i wyznacza dla niego próg decyzyjny.
+
+    Próg wyznaczany jest na predykcjach modelu w stanie po kroku 28 dla kroków 29-34,
+    wykonanych bez aktualizacji wag, a ocena testowa dotyczy predykcji modelu w stanie
+    po kroku 34 dla kroków 35-49, również bez aktualizacji. Zbiór testowy oceniany jest
+    dwukrotnie: z progiem domyślnym (etap "Tuned") i z wyznaczonym progiem (etap "Final").
+
+    Args:
+        stage_prefix: przedrostek nazw etapów zapisywanych w wynikach.
+        val_y: etykiety kroków 29-34.
+        val_proba: prawdopodobieństwa dla kroków 29-34.
+        val_label: nazwa zbioru walidacyjnego zapisywana w wynikach.
+        test_y: etykiety kroków testowych.
+        test_proba: prawdopodobieństwa dla kroków testowych.
+        test_steps: krok czasowy każdej predykcji testowej.
+        default_threshold: próg domyślny używany w etapie "Tuned".
+
+    Returns:
+        Krotka (lista wyników globalnych, wyniki krok po kroku, wyznaczony próg,
+        F1 na zbiorze walidacyjnym). Lista zawiera kolejno wyniki walidacyjne oraz
+        wyniki testowe z progiem domyślnym i z wyznaczonym progiem.
     """
     frozen_threshold, frozen_val_f1 = find_best_threshold(val_y, val_proba)
 
@@ -203,6 +297,26 @@ def evaluate_online_stage(
     test_proba: np.ndarray,
     test_steps: np.ndarray,
 ):
+    """
+    Ocenia przyrostowy wariant z aktualizacją dla zadanego progu.
+
+    Predykcje pochodzą ze schematu test-then-train: każdy krok jest przewidywany przed
+    aktualizacją modelu na jego etykietach.
+
+    Args:
+        stage_prefix: przedrostek nazw etapów zapisywanych w wynikach.
+        threshold: próg decyzyjny.
+        val_y: etykiety zbioru walidacyjnego.
+        val_proba: prawdopodobieństwa dla zbioru walidacyjnego.
+        val_label: nazwa zbioru walidacyjnego zapisywana w wynikach.
+        test_y: etykiety kroków testowych.
+        test_proba: prawdopodobieństwa dla kroków testowych.
+        test_steps: krok czasowy każdej predykcji testowej.
+
+    Returns:
+        Krotka (lista wyników globalnych, wyniki krok po kroku). Lista zawiera kolejno
+        wyniki walidacyjne i testowe.
+    """
 
     res_val = evaluate_predictions(val_y, val_proba, threshold, f"{stage_prefix}_{val_label}")
     res_val["threshold"] = float(threshold)
@@ -224,6 +338,21 @@ def find_best_threshold(
     y_true: np.ndarray | pd.Series,
     y_proba: np.ndarray | pd.Series,
 ) -> Tuple[float, float]:
+    """
+    Wyznacza próg decyzyjny maksymalizujący miarę F1.
+
+    Na podstawie krzywej precyzja-czułość obliczana jest wartość F1 dla każdego
+    możliwego progu i wybierany jest próg o największej wartości F1. Ostatni punkt
+    krzywej jest pomijany, ponieważ nie odpowiada mu żaden próg. Gdy maksymalne F1
+    wynosi 0, zgłaszane jest ostrzeżenie.
+
+    Args:
+        y_true: prawdziwe etykiety.
+        y_proba: prawdopodobieństwa klasy nielegalnej.
+
+    Returns:
+        Krotka (próg, F1 osiągnięte dla tego progu).
+    """
     y_true_arr = np.asarray(y_true)
     y_proba_arr = np.asarray(y_proba)
 

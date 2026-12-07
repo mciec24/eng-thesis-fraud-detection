@@ -1,3 +1,7 @@
+"""
+Przyrostowa sieć GraphSAGE uczona w schemacie test-then-train
+oraz jej wariant zamrożony.
+"""
 import copy
 from typing import List, Optional, Tuple
 import warnings
@@ -18,6 +22,37 @@ from models.graph_utils import (
 )
 
 class IncrementalGraphSAGE:
+    """
+    Przyrostowa sieć GraphSAGE.
+
+    Pierwszy przetwarzany krok czasowy służy wyłącznie do inicjalizacji modelu
+    (init_epochs epok uczenia, bez predykcji). W każdym kolejnym kroku model najpierw
+    wyznacza predykcje dla wierzchołków o znanej etykiecie, a następnie jest douczany
+    przez epochs_per_step epok na podgrafie tego kroku. Optymalizator Adam nie jest
+    tworzony od nowa, więc jego stan przechodzi między krokami.
+
+    Args:
+        in_channels: liczba cech wejściowych wierzchołka.
+        arch_name: nazwa architektury ("2-Layer-Base" lub "3-Layer-Residual").
+        hidden_channels: rozmiar reprezentacji ukrytej.
+        out_channels: liczba klas.
+        dropout: prawdopodobieństwo wyzerowania elementu reprezentacji podczas uczenia.
+        aggr: funkcja agregacji informacji od sąsiadów ("mean" lub "max").
+        lr: współczynnik uczenia optymalizatora Adam.
+        weight_decay: współczynnik regularyzacji L2 wag.
+        epochs_per_step: liczba epok douczania w każdym kroku po inicjalizacji.
+        init_epochs: liczba epok uczenia w pierwszym kroku; None oznacza
+            wartość równą epochs_per_step.
+        random_state: ziarno losowości; ziarno uczenia w kroku t wynosi
+            random_state * 1000 + t.
+        device: urządzenie obliczeń; None oznacza kartę graficzną, jeśli jest
+            dostępna, a w przeciwnym razie procesor.
+        _reset_seed: czy ustawić ziarno przed utworzeniem sieci (parametr wewnętrzny,
+            wyłączany przy kopiowaniu modelu).
+
+    Raises:
+        ValueError: gdy epochs_per_step lub init_epochs nie są dodatnie.
+    """
     def __init__(
         self,
         in_channels: int,
@@ -75,7 +110,14 @@ class IncrementalGraphSAGE:
         self.last_step_: Optional[int] = None
 
     def copy(self) -> "IncrementalGraphSAGE":
-        """Zwraca niezależną kopię modelu i optymalizatora bez resetowania globalnego RNG."""
+        """
+        Zwraca niezależną kopię modelu wraz z wagami, stanem optymalizatora
+        i numerem ostatniego kroku. Nie zmienia stanu globalnego generatora
+        liczb losowych.
+
+        Returns:
+            Nowy obiekt IncrementalGraphSAGE w tym samym stanie co oryginał.
+        """
         cloned = IncrementalGraphSAGE(
             in_channels=self.in_channels,
             arch_name=self.arch_name,
@@ -98,6 +140,18 @@ class IncrementalGraphSAGE:
         return cloned
 
     def _train(self, sub, n_epochs: int, step: int) -> None:
+        """
+        Uczy sieć na podgrafie jednego kroku z ziarnem zależnym od numeru kroku.
+
+        Ustawienie ziarna random_state * 1000 + step przed każdym uczeniem sprawia,
+        że losowość w danym kroku nie zależy od liczby wcześniejszych operacji
+        losowych, np. od tego, czy wcześniej wykonano predykcje.
+
+        Args:
+            sub: podgraf kroku w postaci krotki (x, edge_index, y, labeled_mask).
+            n_epochs: liczba epok uczenia.
+            step: numer kroku czasowego.
+        """
         set_seed(self.random_state * 1000 + step)
         train_epochs(self.model, self.optimizer, self.criterion, sub, n_epochs)
 
@@ -108,7 +162,26 @@ class IncrementalGraphSAGE:
         end_step: int,
         step_cache: Optional[StepCache] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Schemat test-then-train dla kroków [start_step, end_step]."""
+        """
+        Przetwarza kroki od start_step do end_step w schemacie test-then-train.
+
+        Metodę można wywoływać wielokrotnie dla kolejnych przedziałów kroków;
+        kontynuacja zaczyna się od stanu po ostatnim przetworzonym kroku.
+
+        Args:
+            data: pełny graf zbioru Elliptic.
+            start_step: pierwszy przetwarzany krok czasowy.
+            end_step: ostatni przetwarzany krok czasowy.
+            step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+
+        Returns:
+            Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+            predykcji) dla wszystkich przewidzianych kroków.
+
+        Raises:
+            ValueError: gdy start_step nie jest późniejszy od ostatniego
+                przetworzonego kroku.
+        """
         if self.last_step_ is not None and start_step <= self.last_step_:
             raise ValueError(
                 f"Naruszenie chronologii: otrzymano krok {start_step}, "
@@ -153,7 +226,25 @@ class IncrementalGraphSAGE:
         end_step: int,
         step_cache: Optional[StepCache] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Ewaluacja zamrożonego modelu (bez aktualizacji wag) na krokach [start_step, end_step]."""
+        """
+        Wyznacza predykcje dla kroków od start_step do end_step bez aktualizacji wag.
+
+        Służy do oceny wariantu zamrożonego: wszystkie kroki przewidywane są modelem
+        w jego bieżącym stanie, a stan modelu się nie zmienia.
+
+        Args:
+            data: pełny graf zbioru Elliptic.
+            start_step: pierwszy przewidywany krok czasowy.
+            end_step: ostatni przewidywany krok czasowy.
+            step_cache: słownik podgrafów utworzony przez build_step_subgraphs.
+
+        Returns:
+            Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+            predykcji).
+
+        Raises:
+            RuntimeError: gdy model nie został jeszcze wytrenowany.
+        """
         if not self.is_fitted_:
             raise RuntimeError("Model nie został jeszcze wytrenowany.")
         return predict_range_steps(

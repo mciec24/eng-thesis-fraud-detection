@@ -1,3 +1,8 @@
+"""
+Przyrostowa regresja logistyczna uczona w schemacie test-then-train
+oraz jej wariant zamrożony.
+"""
+
 from copy import deepcopy
 from typing import Any, List, Optional, Tuple
 import warnings
@@ -9,6 +14,34 @@ from sklearn.preprocessing import StandardScaler
 
 
 class IncrementalLogReg:
+    """
+    Przyrostowa regresja logistyczna.
+
+    Łączy przyrostową standaryzację cech (StandardScaler.partial_fit) z klasyfikatorem
+    SGDClassifier z logarytmiczną funkcją straty, optymalizowanym stochastycznym
+    spadkiem gradientu. Pierwszy przetwarzany krok czasowy służy wyłącznie do
+    inicjalizacji skalera i klasyfikatora (bez predykcji). W każdym kolejnym kroku model
+    najpierw wyznacza predykcje stanem sprzed kroku, a następnie aktualizuje statystyki
+    skalera i wagi klasyfikatora w epochs_per_step przejściach. Generator liczb losowych
+    klasyfikatora tworzony jest jednokrotnie, więc jego stan przechodzi między
+    wywołaniami partial_fit i każda epoka otrzymuje inną permutację obserwacji.
+
+    Args:
+        alpha: współczynnik regularyzacji.
+        learning_rate: harmonogram kroku uczenia SGDClassifier (np. "constant"
+            lub "optimal").
+        eta0: początkowy krok uczenia.
+        penalty: rodzaj regularyzacji.
+        epochs_per_step: liczba przejść partial_fit w każdym kroku czasowym.
+        random_state: ziarno generatora liczb losowych klasyfikatora.
+        time_col: nazwa kolumny z numerem kroku czasowego; nie jest cechą modelu.
+        drop_cols: pozostałe kolumny niebędące cechami modelu.
+        **sgd_kwargs: dodatkowe parametry przekazywane do SGDClassifier.
+
+    Raises:
+        ValueError: gdy w sgd_kwargs podano funkcję straty inną niż "log_loss"
+            lub gdy epochs_per_step nie jest dodatnie.
+    """
     def __init__(
         self,
         alpha: float = 1e-4,
@@ -49,10 +82,24 @@ class IncrementalLogReg:
         self.last_step_: Optional[int] = None
 
     def copy(self) -> "IncrementalLogReg":
-        """Zwraca niezależną kopię wraz z wytrenowanymi wagami i stanem skalera."""
+        """
+        Zwraca niezależną kopię modelu wraz z wagami, stanem skalera, stanem generatora
+        liczb losowych i numerem ostatniego kroku.
+        """
         return deepcopy(self)
 
     def _validate_inputs(self, X: pd.DataFrame, y: pd.Series) -> None:
+        """
+        Sprawdza zgodność indeksów X i y oraz obecność kolumny kroku czasowego.
+
+        Args:
+            X: ramka danych z cechami i kolumną kroku czasowego.
+            y: etykiety (1 - nielegalna, 0 - legalna).
+
+        Raises:
+            ValueError: gdy indeksy X i y się różnią.
+            KeyError: gdy w X brakuje kolumny time_col.
+        """
         if not X.index.equals(y.index):
             raise ValueError("X i y muszą mieć identyczne indeksy.")
         if self.time_col not in X.columns:
@@ -64,9 +111,28 @@ class IncrementalLogReg:
         y: pd.Series,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Przechodzi chronologicznie po krokach czasowych w schemacie test-then-train:
-        - Przy pierwszym wywołaniu (niewytrenowany model): pierwszy krok służy tylko do inicjalizacji.
-        - Przy kolejnych krokach (oraz przy kontynuacji na X_test): najpierw predykcja, potem partial_fit.
+        Przetwarza kroki czasowe zawarte w X w schemacie test-then-train.
+
+        Kroki przetwarzane są w kolejności rosnącej. Przed predykcją dane kroku
+        standaryzowane są statystykami z kroków wcześniejszych; po zapisaniu predykcji
+        statystyki skalera są aktualizowane, a dane standaryzowane ponownie przed
+        uczeniem. Lista cech ustalana jest przy pierwszym wywołaniu. Metodę można
+        wywoływać wielokrotnie dla kolejnych przedziałów kroków; kontynuacja zaczyna się
+        od stanu po ostatnim przetworzonym kroku.
+
+        Args:
+            X: ramka danych z cechami i kolumną kroku czasowego.
+            y: etykiety (1 - nielegalna, 0 - legalna) o tym samym indeksie co X.
+
+        Returns:
+            Krotka (etykiety, prawdopodobieństwa klasy nielegalnej, kroki czasowe
+            predykcji) dla wszystkich przewidzianych kroków; dla pustego X
+            puste tablice.
+
+        Raises:
+            ValueError: gdy indeksy X i y się różnią lub gdy najwcześniejszy krok w X
+                nie jest późniejszy od ostatniego przetworzonego kroku.
+            KeyError: gdy w X brakuje kolumny time_col.
         """
         self._validate_inputs(X, y)
 
@@ -125,7 +191,23 @@ class IncrementalLogReg:
         return np.array(y_true), np.array(y_proba), np.array(eval_steps)
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        """Standardowe API sklearn — automatycznie usuwa kolumny, skaluje i przewiduje (tryb zamrożony)."""
+        """
+        Wyznacza prawdopodobieństwa klas bez aktualizacji modelu.
+
+        Służy do oceny wariantu zamrożonego: wybiera kolumny cech ustalone podczas
+        uczenia, standaryzuje je bieżącymi statystykami skalera i zwraca predykcje
+        klasyfikatora. Stan modelu się nie zmienia.
+
+        Args:
+            X: ramka danych zawierająca co najmniej kolumny cech użyte podczas uczenia.
+
+        Returns:
+            Tablica o wymiarach (liczba obserwacji, 2) z prawdopodobieństwami klasy
+            legalnej i nielegalnej.
+
+        Raises:
+            RuntimeError: gdy model nie został jeszcze wytrenowany.
+        """
         if not self.is_fitted_ or self.feature_cols_ is None:
             raise RuntimeError("Model nie został jeszcze wytrenowany.")
         X_scaled = self.scaler.transform(X[self.feature_cols_].to_numpy())

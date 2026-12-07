@@ -1,3 +1,19 @@
+"""
+Eksperyment dla przyrostowej sieci GraphSAGE (warianty z aktualizacją i zamrożony).
+
+Dla każdej z czterech konfiguracji (sieć dwuwarstwowa lub trójwarstwowa z połączeniem
+rezydualnym, graf skierowany lub nieskierowany) skrypt kolejno:
+    1. ocenia model bazowy z ustalonymi z góry hiperparametrami i progiem 0,5,
+    2. stroi hiperparametry biblioteką Optuna na krokach 17-28 (średnie PR-AUC
+       z bloków trzykrokowych) i ocenia model ze strojonymi hiperparametrami
+       przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 i ocenia model finalny,
+    4. ocenia wariant zamrożony z osobno wyznaczonym progiem.
+Do pliku outputs/models/best_graphsage_incremental_model.pt zapisywana jest zawsze
+konfiguracja SELECTED_ARCH i SELECTED_GRAPH_TYPE, a wyniki wszystkich etapów
+i prób strojenia - do plików CSV w katalogu outputs/metrics.
+"""
+
 import copy
 from pathlib import Path
 import sys
@@ -39,7 +55,18 @@ SELECTED_GRAPH_TYPE = "undirected"
 
 
 def optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
-    """Kopia stanu optymalizatora z tensorami na CPU (plik .pt wczyta się bez CUDA)."""
+    """
+    Zwraca kopię stanu optymalizatora z tensorami przeniesionymi na procesor.
+
+    Dzięki temu zapisany plik .pt można wczytać również na komputerze bez karty
+    graficznej. Stan oryginalnego optymalizatora nie zmienia się.
+
+    Args:
+        optimizer: optymalizator, którego stan jest kopiowany.
+
+    Returns:
+        Słownik stanu optymalizatora w formacie zwracanym przez state_dict().
+    """
     state_dict = copy.deepcopy(optimizer.state_dict())
     for state in state_dict["state"].values():
         for key, value in state.items():
@@ -49,6 +76,21 @@ def optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
 
 
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę przyrostowego GraphSAGE dla wszystkich konfiguracji.
+
+    Wariant z aktualizacją ocenia się w schemacie test-then-train: model po kroku 34
+    kontynuuje uczenie na krokach 35-49 na kopii, dzięki czemu z tego samego stanu
+    można wyznaczyć predykcje wariantu zamrożonego. Próg wariantu zamrożonego
+    wyznaczany jest na predykcjach modelu w stanie po kroku 28 dla kroków 29-34,
+    wykonanych bez aktualizacji. Na koniec wypisywana jest konfiguracja o najwyższym
+    walidacyjnym PR-AUC (informacyjnie) i zapisywana konfiguracja wybrana do dalszych
+    eksperymentów.
+
+    Raises:
+        RuntimeError: gdy wśród badanych konfiguracji nie ma konfiguracji wskazanej
+            przez SELECTED_ARCH i SELECTED_GRAPH_TYPE.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Urządzenie obliczeniowe: {device}")
 

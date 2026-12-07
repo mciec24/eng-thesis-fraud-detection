@@ -1,3 +1,15 @@
+"""
+Eksperyment dla XGBoosta z ponownym trenowaniem przed każdym krokiem.
+
+Skrypt korzysta z hiperparametrów wybranych przez skrypt wsadowego XGBoosta
+(outputs/models/best_xgb_batch_model.pkl). Przed każdym krokiem t model uczony jest
+od początku na krokach 1, ..., t-1 (okno rosnące) albo, gdy ustawiono WINDOW_SIZE,
+na WINDOW_SIZE ostatnich krokach (okno przesuwne). Próg maksymalizujący F1
+wyznaczany jest na predykcjach z kroków 29-34 uzyskanych tą samą procedurą, a ocena
+na krokach 35-49 obejmuje próg 0,5 i próg wyznaczony. Wyniki zapisywane są do plików
+CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List
@@ -25,7 +37,18 @@ VARIANT_NAME = "Retrained"
 
 
 def main() -> None:
+    """
+    Przeprowadza dobór progu i ocenę wariantu z ponownym trenowaniem dla XGBoosta.
 
+    Dla okna rosnącego wykonywana jest kontrola spójności: model wytrenowany przed
+    pierwszym krokiem testowym uczy się na tych samych danych (kroki 1-34), z tymi
+    samymi hiperparametrami i ziarnem co zapisany model wsadowy, a uczenie w jednym
+    wątku jest powtarzalne, więc ich predykcje dla tego kroku muszą być identyczne
+    z dokładnością numeryczną.
+
+    Raises:
+        FileNotFoundError: gdy brak pliku z modelem wsadowego XGBoosta.
+    """
     batch_bundle_path = ROOT_DIR / "outputs" / "models" / "best_xgb_batch_model.pkl"
     if not batch_bundle_path.exists():
         raise FileNotFoundError(

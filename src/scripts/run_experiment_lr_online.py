@@ -1,3 +1,20 @@
+"""
+Eksperyment dla przyrostowej regresji logistycznej
+(warianty z aktualizacją i zamrożony).
+
+Skrypt kolejno:
+    1. ocenia model bazowy z ustalonymi z góry hiperparametrami przy progu 0,5,
+    2. dobiera hiperparametry przeszukiwaniem siatki (liczba epok na krok, alpha,
+       eta0 i harmonogram kroku uczenia) w ocenie sekwencyjnej na krokach 17-28
+       (średnie PR-AUC z bloków trzykrokowych) i ocenia model ze strojonymi
+       hiperparametrami przy progu 0,5,
+    3. wyznacza próg maksymalizujący F1 na krokach 29-34 i ocenia model finalny,
+    4. ocenia wariant zamrożony z osobno wyznaczonym progiem.
+Model w stanie po kroku 34 wraz z progiem i hiperparametrami zapisywany jest do pliku
+outputs/models/best_lr_incremental_model.pkl, a wyniki wszystkich etapów
+i przeszukiwania siatki - do plików CSV w katalogu outputs/metrics.
+"""
+
 from pathlib import Path
 import sys
 from typing import Any, Dict, List
@@ -21,10 +38,15 @@ HP_END_STEP = 28
 HP_BLOCK_SIZE = 3
 DEFAULT_THRESHOLD = 0.5
 
-
-
-
 def main() -> None:
+    """
+    Przeprowadza strojenie i ocenę przyrostowej regresji logistycznej.
+
+    Wariant z aktualizacją oceniany jest w schemacie test-then-train na kopii modelu
+    w stanie po kroku 34, dzięki czemu z tego samego stanu można wyznaczyć predykcje
+    wariantu zamrożonego. Próg wariantu zamrożonego wyznaczany jest na predykcjach
+    modelu w stanie po kroku 28 dla kroków 29-34, wykonanych bez aktualizacji.
+    """
     X_train, y_train, X_test, y_test = load_processed_data()
 
     test_y_ref = y_test.to_numpy()
